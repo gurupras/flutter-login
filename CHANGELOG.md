@@ -1,3 +1,15 @@
+## 0.22.0
+
+- Browser sign-in checks the `state` it sent, and ignores a redirect that
+  does not carry it. Cancel and a 5-minute timeout end the attempt with a
+  clear message, as does a taken callback port. Needs liblogin_native 0.6.0.
+- The sign-in sends `prompt=select_account` and asks for the `profile` scope.
+- Renewal falls back to `/api/jwt/refresh` when `/oauth2/token` answers
+  `invalid_client` (public clients that do not need a secret with PKCE).
+- `AuthService.signOut()` revokes the refresh token on the server
+  (`POST /login/logout`, needs login-backend 0.13+), clears the local session,
+  and opens the browser logout. A failed revoke never blocks the local sign-out.
+
 ## 0.21.0
 
 - `LoginConfig.describeDevice` names the device on every sign-in: email

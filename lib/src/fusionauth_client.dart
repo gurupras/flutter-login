@@ -80,7 +80,55 @@ class FusionAuthClient {
     if (result.statusCode == 200) {
       final response = json.decode(result.body);
       return TokenResponse.fromJson(response);
-    } else {
+    }
+    // A public client (client authentication "not required when using PKCE")
+    // is answered invalid_client on the route above. FusionAuth's own refresh
+    // endpoint takes the refresh token alone, so renewal falls back to it.
+    if (_isInvalidClient(result)) return _jwtRefresh(refreshToken);
+    throw AuthServerException(result.statusCode, result.body);
+  }
+
+  static bool _isInvalidClient(http.Response r) {
+    if (r.statusCode != 400 && r.statusCode != 401) return false;
+    try {
+      final body = json.decode(r.body);
+      return body is Map && body['error'] == 'invalid_client';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<TokenResponse> _jwtRefresh(String refreshToken) async {
+    final result = await _client.post(
+      Uri.parse('$_origin/api/jwt/refresh'),
+      headers: {'content-type': 'application/json'},
+      body: json.encode({'refreshToken': refreshToken}),
+    );
+    if (result.statusCode != 200) {
+      // This endpoint words a dead refresh token as 404; map it to the
+      // invalid_grant the caller treats as "this login is over".
+      if (result.statusCode == 404) {
+        throw AuthServerException(400, '{"error":"invalid_grant"}');
+      }
+      throw AuthServerException(result.statusCode, result.body);
+    }
+    final response = json.decode(result.body) as Map<String, dynamic>;
+    return TokenResponse(
+      accessToken: response['token'] as String,
+      expiresIn: (response['expiresIn'] as int?) ?? 0,
+      refreshToken: (response['refreshToken'] as String?) ?? refreshToken,
+      tokenType: 'Bearer',
+    );
+  }
+
+  /// Revokes [refreshToken] server-side (the sign-in server holds the key).
+  Future<void> revokeRefreshToken(String refreshToken) async {
+    final result = await _client.post(
+      Uri.parse('$signupOrigin/login/logout'),
+      headers: {'content-type': 'application/json'},
+      body: json.encode({'refreshToken': refreshToken}),
+    );
+    if (result.statusCode != 200 && result.statusCode != 204) {
       throw AuthServerException(result.statusCode, result.body);
     }
   }

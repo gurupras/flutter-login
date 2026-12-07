@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:jwt_decoder/jwt_decoder.dart';
 import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 import 'package:liblogin_native/liblogin_native.dart';
 import 'package:nanoid/nanoid.dart';
 import 'package:logger/logger.dart';
@@ -135,6 +136,11 @@ class AuthService {
   Stream<SignInResult> get signInResults => _signInResultController.stream;
 
   static const String _genericSignInFailure = "Couldn't sign in. Try again.";
+  static const String _portInUseFailure =
+      "Another program is using the sign-in port. Close it and try again.";
+  static const String _timedOutFailure =
+      "Sign-in took too long and was stopped. Try again.";
+
   static const String _networkFailure =
       "Couldn't reach the sign-in server. Check your connection and try again.";
   static const String _genericRecoveryFailure =
@@ -263,6 +269,7 @@ class AuthService {
   int _signInAttempt = 0;
   bool _browserAttemptPending = false;
   bool _dropNextRedirect = false;
+  String? _pendingState;
 
   // Self-healing retry for the proactive refresh. When a scheduled refresh
   // fails (transient network error, device was Dozing at fire time, …) we do
@@ -310,10 +317,10 @@ class AuthService {
     _libloginNative.setAuthRedirectHandler((url) => _handleAuthRedirect(url));
   }
 
-  Future<void> _handleAuthRedirect(String urlString) async {
-    log.i('[AuthService] _handleAuthRedirect called with URL: $urlString');
-    final Uri uri = Uri.parse(urlString);
-    await _processAuthRedirect(uri);
+  /// Returns whether the sign-in succeeded; the browser's success page waits
+  /// on this. The URL carries the code and state, so it is never logged.
+  Future<bool> _handleAuthRedirect(String urlString) async {
+    return _processAuthRedirect(Uri.parse(urlString));
   }
 
   Future<void> init() async {
@@ -395,27 +402,37 @@ class AuthService {
     return fallback;
   }
 
-  Future<void> _processAuthRedirect(Uri uri) async {
+  Future<bool> _processAuthRedirect(Uri uri) async {
     final attempt = _signInAttempt;
     _browserAttemptPending = false;
+    final expectedState = _pendingState;
+    _pendingState = null;
     if (_dropNextRedirect) {
       _dropNextRedirect = false;
       log.i('Dropping a browser sign-in the user already backed out of');
-      return;
+      return false;
+    }
+    if (expectedState == null ||
+        uri.queryParameters['state'] != expectedState) {
+      log.w('Ignoring a sign-in redirect that does not match the attempt');
+      return false;
     }
     try {
       final String? code = uri.queryParameters['code'];
       if (code == null) {
-        // OAuth reports a user who declined consent as error=access_denied.
         final error = uri.queryParameters['error'];
-        if (error == 'access_denied') {
-          log.i('Sign-in redirect reports the user cancelled');
-          _publishSignInResult(const SignInCancelled());
-          return;
+        switch (error) {
+          case 'access_denied':
+            // The person declined at the provider or closed the consent.
+            log.i('Sign-in redirect reports the user cancelled');
+            _publishSignInResult(const SignInCancelled());
+          case 'timeout':
+            _publishSignInResult(const SignInFailed(_timedOutFailure));
+          default:
+            log.w('Sign-in redirect carried an error ($error)');
+            _publishSignInResult(const SignInFailed(_genericSignInFailure));
         }
-        log.w('Authorization code not found in redirect URI (error=$error)');
-        _publishSignInResult(const SignInFailed(_genericSignInFailure));
-        return;
+        return false;
       }
 
       final codeVerifier = await _secureStorage.read(key: 'code_verifier');
@@ -425,16 +442,18 @@ class AuthService {
       );
       if (attempt != _signInAttempt) {
         log.i('Dropping a browser sign-in the user already backed out of');
-        return;
+        return false;
       }
       await _replaceSessionWithTokens(tokens);
       log.i('Exchanged code for tokens and stored them successfully');
       _publishSignInResult(const SignInSucceeded());
+      return true;
     } catch (e) {
-      log.e('Failed to handle auth redirect: $e');
+      log.e('Failed to handle auth redirect: ${e.runtimeType}');
       _publishSignInResult(
         SignInFailed(_userFacingFailure(e, serverWritesForUsers: false)),
       );
+      return false;
     }
   }
 
@@ -656,6 +675,9 @@ class AuthService {
       final codeChallenge = AuthService.generateCodeChallenge(codeVerifier!);
       await _secureStorage.write(key: 'code_verifier', value: codeVerifier);
 
+      final state = AuthService.generateCodeVerifier();
+      _pendingState = state;
+
       final String origin = _config.loginDomain.contains('://')
           ? _config.loginDomain
           : 'https://${_config.loginDomain}';
@@ -668,9 +690,13 @@ class AuthService {
           'client_id': _config.loginClientID,
           'redirect_uri': _config.loginRedirectURI,
           'response_type': 'code',
-          'scope': 'openid email offline_access',
+          'scope': 'openid email profile offline_access',
           'code_challenge': codeChallenge,
           'code_challenge_method': 'S256',
+          'state': state,
+          // Always offer the account chooser: a browser already signed in to
+          // one Google account must not silently reuse it.
+          'prompt': 'select_account',
           'tenantId': _config.loginTenantID,
           'idp_hint': idpHint,
         },
@@ -686,8 +712,14 @@ class AuthService {
         log.w('Could not launch $authUri');
       }
       return launched;
+    } on PortInUse {
+      log.w('The sign-in port is already in use');
+      _browserAttemptPending = false;
+      _pendingState = null;
+      _publishSignInResult(const SignInFailed(_portInUseFailure));
+      return false;
     } catch (e) {
-      log.e('Failed to initiate $providerLabel login: $e');
+      log.e('Failed to initiate $providerLabel login: ${e.runtimeType}');
       return false;
     }
   }
@@ -735,6 +767,39 @@ class AuthService {
   void cancelPendingSignIn() {
     _signInAttempt++;
     if (_browserAttemptPending) _dropNextRedirect = true;
+    // Dropping the state closes the door on a redirect that comes later.
+    _pendingState = null;
+  }
+
+  /// Full sign-out: the sign-in server revokes the refresh token (best effort,
+  /// so being offline never blocks signing out), local storage is cleared, and
+  /// the browser's FusionAuth session is ended so the next Google sign-in
+  /// shows the account chooser instead of reusing this account.
+  Future<void> signOut() async {
+    final refreshToken = _currentRefreshToken;
+    if (refreshToken != null) {
+      try {
+        await _fusionAuthClient
+            .revokeRefreshToken(refreshToken)
+            .timeout(const Duration(seconds: 10));
+      } catch (e) {
+        log.w('Could not revoke the refresh token: ${e.runtimeType}');
+      }
+    }
+    await logout();
+    try {
+      final origin = _config.loginDomain.contains('://')
+          ? _config.loginDomain
+          : 'https://${_config.loginDomain}';
+      await launchUrl(
+        Uri.parse(
+          '$origin/oauth2/logout',
+        ).replace(queryParameters: {'client_id': _config.loginClientID}),
+        mode: LaunchMode.externalApplication,
+      );
+    } catch (e) {
+      log.w('Could not open the browser sign-out page: ${e.runtimeType}');
+    }
   }
 
   Future<void> logout() async {
@@ -860,10 +925,7 @@ class AuthService {
 
     await _secureStorage.write(key: _accessTokenKey, value: tokens.accessToken);
     if (tokens.idToken != null) {
-      await _secureStorage.write(
-        key: _idTokenKey,
-        value: tokens.idToken,
-      );
+      await _secureStorage.write(key: _idTokenKey, value: tokens.idToken);
     }
     if (tokens.refreshToken != null) {
       await _secureStorage.write(

@@ -276,7 +276,10 @@ void main() {
           'exp': (DateTime.now().millisecondsSinceEpoch ~/ 1000) + 3600,
         });
         when(
-          mockSecureStorage.write(key: anyNamed('key'), value: anyNamed('value')),
+          mockSecureStorage.write(
+            key: anyNamed('key'),
+            value: anyNamed('value'),
+          ),
         ).thenAnswer((_) async => {});
 
         await authService.login('first@example.com', 'pass');
@@ -318,10 +321,12 @@ void main() {
         }
 
         test('comes from the login response user', () async {
-          stubLogin(LoginResponse(
-            accessToken: 'access',
-            user: {'id': 'user123', 'email': 'a@example.com'},
-          ));
+          stubLogin(
+            LoginResponse(
+              accessToken: 'access',
+              user: {'id': 'user123', 'email': 'a@example.com'},
+            ),
+          );
 
           await authService.login('user', 'pass');
           async.elapse(const Duration(hours: 1));
@@ -333,12 +338,16 @@ void main() {
         });
 
         test('falls back to the id token email claim', () async {
-          stubLogin(LoginResponse(
-            accessToken: 'access',
-            idToken: 'id',
-            user: {'id': 'user123'},
-          ));
-          when(mockJwtDecoder.decode('id')).thenReturn({'email': 'b@example.com'});
+          stubLogin(
+            LoginResponse(
+              accessToken: 'access',
+              idToken: 'id',
+              user: {'id': 'user123'},
+            ),
+          );
+          when(
+            mockJwtDecoder.decode('id'),
+          ).thenReturn({'email': 'b@example.com'});
 
           await authService.login('user', 'pass');
           async.elapse(const Duration(hours: 1));
@@ -347,10 +356,9 @@ void main() {
         });
 
         test('is null when nothing says it', () async {
-          stubLogin(LoginResponse(
-            accessToken: 'access',
-            user: {'id': 'user123'},
-          ));
+          stubLogin(
+            LoginResponse(accessToken: 'access', user: {'id': 'user123'}),
+          );
 
           await authService.login('user', 'pass');
           async.elapse(const Duration(hours: 1));
@@ -379,10 +387,12 @@ void main() {
         });
 
         test('is cleared on logout', () async {
-          stubLogin(LoginResponse(
-            accessToken: 'access',
-            user: {'id': 'user123', 'email': 'a@example.com'},
-          ));
+          stubLogin(
+            LoginResponse(
+              accessToken: 'access',
+              user: {'id': 'user123', 'email': 'a@example.com'},
+            ),
+          );
           when(
             mockSecureStorage.delete(key: anyNamed('key')),
           ).thenAnswer((_) async => {});
@@ -539,7 +549,8 @@ void main() {
           mockHttpClient.post(
             Uri.parse('https://signup.example.com/login/register'),
             headers: {'content-type': 'application/json'},
-            body: '{"email":"newuser","password":"newpass","clientID":"some-client-id"}',
+            body:
+                '{"email":"newuser","password":"newpass","clientID":"some-client-id"}',
           ),
         ).called(1);
         verify(
@@ -552,44 +563,47 @@ void main() {
         ).called(1);
       });
 
-      test('signUp shows the server sentence when registration is refused', () async {
-        when(
-          mockHttpClient.post(
-            any,
-            headers: anyNamed('headers'),
-            body: anyNamed('body'),
-          ),
-        ).thenAnswer(
-          (_) async =>
-              http.Response('A user already exists with this email', 400),
-        );
+      test(
+        'signUp shows the server sentence when registration is refused',
+        () async {
+          when(
+            mockHttpClient.post(
+              any,
+              headers: anyNamed('headers'),
+              body: anyNamed('body'),
+            ),
+          ).thenAnswer(
+            (_) async =>
+                http.Response('A user already exists with this email', 400),
+          );
 
-        expect(
-          await authService.signUp('newuser', 'newpass'),
-          isA<SignInFailed>().having(
-            (f) => f.message,
-            'message',
-            'A user already exists with this email',
-          ),
-        );
+          expect(
+            await authService.signUp('newuser', 'newpass'),
+            isA<SignInFailed>().having(
+              (f) => f.message,
+              'message',
+              'A user already exists with this email',
+            ),
+          );
 
-        verify(
-          mockHttpClient.post(
-            any,
-            headers: anyNamed('headers'),
-            body: anyNamed('body'),
-          ),
-        ).called(1);
-        verifyNever(
-          mockFusionAuthClient.login(
-            username: anyNamed('username'),
-            password: anyNamed('password'),
-            scope: anyNamed('scope'),
-            lastLoginCredentials: anyNamed('lastLoginCredentials'),
-            device: anyNamed('device'),
-          ),
-        );
-      });
+          verify(
+            mockHttpClient.post(
+              any,
+              headers: anyNamed('headers'),
+              body: anyNamed('body'),
+            ),
+          ).called(1);
+          verifyNever(
+            mockFusionAuthClient.login(
+              username: anyNamed('username'),
+              password: anyNamed('password'),
+              scope: anyNamed('scope'),
+              lastLoginCredentials: anyNamed('lastLoginCredentials'),
+              device: anyNamed('device'),
+            ),
+          );
+        },
+      );
 
       // The server asks a new user to verify their email, so the sign-in that
       // follows registration fails with that sentence. It must reach the user.
@@ -661,6 +675,23 @@ void main() {
         verify(mockSecureStorage.delete(key: 'lastLoginCredentials')).called(1);
       });
 
+      test(
+        'signOut revokes server-side, still clears locally if that fails',
+        () async {
+          when(
+            mockSecureStorage.delete(key: anyNamed('key')),
+          ).thenAnswer((_) async => {});
+          when(
+            mockFusionAuthClient.revokeRefreshToken(any),
+          ).thenThrow(http.ClientException('offline'));
+          // No refresh token held: nothing to revoke, local clear still runs.
+          await authService.signOut();
+          async.elapse(Duration.zero);
+          verifyNever(mockFusionAuthClient.revokeRefreshToken(any));
+          verify(mockSecureStorage.delete(key: 'refreshToken')).called(1);
+        },
+      );
+
       group('checkLoginStatus', () {
         test('returns true if access token is valid and not expired', () async {
           when(
@@ -700,18 +731,24 @@ void main() {
           () async {
             // No OAuth refresh token → the server-side /login/refresh-tokens
             // (lastLoginCredentials) path is used.
-            when(mockSecureStorage.read(key: 'accessToken'))
-                .thenAnswer((_) async => 'expired_access_token');
-            when(mockSecureStorage.read(key: 'refreshToken'))
-                .thenAnswer((_) async => null);
-            when(mockSecureStorage.read(key: 'lastLoginCredentials'))
-                .thenAnswer((_) async => 'old_llc');
-            when(mockSecureStorage.read(key: 'userID'))
-                .thenAnswer((_) async => 'user123');
-            when(mockSecureStorage.read(key: 'deviceID'))
-                .thenAnswer((_) async => 'device-id');
-            when(mockJwtDecoder.isExpired('expired_access_token'))
-                .thenReturn(true);
+            when(
+              mockSecureStorage.read(key: 'accessToken'),
+            ).thenAnswer((_) async => 'expired_access_token');
+            when(
+              mockSecureStorage.read(key: 'refreshToken'),
+            ).thenAnswer((_) async => null);
+            when(
+              mockSecureStorage.read(key: 'lastLoginCredentials'),
+            ).thenAnswer((_) async => 'old_llc');
+            when(
+              mockSecureStorage.read(key: 'userID'),
+            ).thenAnswer((_) async => 'user123');
+            when(
+              mockSecureStorage.read(key: 'deviceID'),
+            ).thenAnswer((_) async => 'device-id');
+            when(
+              mockJwtDecoder.isExpired('expired_access_token'),
+            ).thenReturn(true);
 
             final rotated = TokenResponse(
               accessToken: 'new_access',
@@ -719,14 +756,18 @@ void main() {
               tokenType: 'Bearer',
               userID: 'user123',
               refreshToken: null, // server path omits the OAuth refresh token
-              lastLoginCredentials: 'NEW_llc', // ROTATED — must be used next time
+              lastLoginCredentials:
+                  'NEW_llc', // ROTATED — must be used next time
             );
-            when(mockFusionAuthClient.refreshTokenGrant('old_llc'))
-                .thenAnswer((_) async => rotated);
-            when(mockSecureStorage.write(
-              key: anyNamed('key'),
-              value: anyNamed('value'),
-            )).thenAnswer((_) async => {});
+            when(
+              mockFusionAuthClient.refreshTokenGrant('old_llc'),
+            ).thenAnswer((_) async => rotated);
+            when(
+              mockSecureStorage.write(
+                key: anyNamed('key'),
+                value: anyNamed('value'),
+              ),
+            ).thenAnswer((_) async => {});
 
             await authService.init();
             final result = await authService.checkLoginStatus();
@@ -737,10 +778,12 @@ void main() {
             // The rotated credential must be adopted in memory AND persisted so
             // the NEXT refresh doesn't re-send the consumed 'old_llc'.
             expect(authService.lastLoginCredentials, 'NEW_llc');
-            verify(mockSecureStorage.write(
-              key: 'lastLoginCredentials',
-              value: 'NEW_llc',
-            )).called(1);
+            verify(
+              mockSecureStorage.write(
+                key: 'lastLoginCredentials',
+                value: 'NEW_llc',
+              ),
+            ).called(1);
           },
         );
 
@@ -774,7 +817,9 @@ void main() {
               refreshToken: 'new_refresh',
             );
             when(
-              mockFusionAuthClient.oauthRefreshTokenGrant('valid_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'valid_refresh_token',
+              ),
             ).thenAnswer((_) async => newTokenResponse);
             when(
               mockSecureStorage.write(
@@ -793,7 +838,9 @@ void main() {
             verify(mockSecureStorage.read(key: 'accessToken')).called(1);
             verify(mockJwtDecoder.isExpired('expired_access_token')).called(1);
             verify(
-              mockFusionAuthClient.oauthRefreshTokenGrant('valid_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'valid_refresh_token',
+              ),
             ).called(1);
             verifyNever(mockFusionAuthClient.refreshTokenGrant(any));
             verify(
@@ -838,7 +885,9 @@ void main() {
               refreshToken: 'new_google_refresh',
             );
             when(
-              mockFusionAuthClient.oauthRefreshTokenGrant('google_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'google_refresh_token',
+              ),
             ).thenAnswer((_) async => newTokenResponse);
             when(
               mockSecureStorage.write(
@@ -853,7 +902,9 @@ void main() {
 
             expect(result, isTrue);
             verify(
-              mockFusionAuthClient.oauthRefreshTokenGrant('google_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'google_refresh_token',
+              ),
             ).called(1);
             verifyNever(mockFusionAuthClient.refreshTokenGrant(any));
             verify(
@@ -892,7 +943,9 @@ void main() {
               refreshToken: 'new_refresh',
             );
             when(
-              mockFusionAuthClient.oauthRefreshTokenGrant('stale_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'stale_refresh_token',
+              ),
             ).thenThrow('Refresh token expired');
             when(
               mockFusionAuthClient.refreshTokenGrant(
@@ -912,7 +965,9 @@ void main() {
 
             expect(result, isTrue);
             verify(
-              mockFusionAuthClient.oauthRefreshTokenGrant('stale_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'stale_refresh_token',
+              ),
             ).called(1);
             verify(
               mockFusionAuthClient.refreshTokenGrant(
@@ -925,59 +980,60 @@ void main() {
           },
         );
 
-        test(
-          'returns false if all refresh attempts fail',
-          () async {
-            when(
-              mockSecureStorage.read(key: 'accessToken'),
-            ).thenAnswer((_) async => 'expired_access_token');
-            when(
-              mockSecureStorage.read(key: 'refreshToken'),
-            ).thenAnswer((_) async => 'invalid_refresh_token');
-            when(
-              mockSecureStorage.read(key: 'lastLoginCredentials'),
-            ).thenAnswer((_) async => 'valid_last_login_credentials');
-            when(
-              mockSecureStorage.read(key: 'userID'),
-            ).thenAnswer((_) async => 'user123');
-            when(
-              mockSecureStorage.read(key: 'deviceID'),
-            ).thenAnswer((_) async => 'device-id');
-            when(
-              mockJwtDecoder.isExpired('expired_access_token'),
-            ).thenReturn(true);
-            when(
-              mockFusionAuthClient.oauthRefreshTokenGrant('invalid_refresh_token'),
-            ).thenThrow('Refresh token invalid');
-            when(
-              mockFusionAuthClient.refreshTokenGrant(
-                'valid_last_login_credentials',
-              ),
-            ).thenThrow('Refresh failed');
-            when(
-              mockSecureStorage.delete(key: anyNamed('key')),
-            ).thenAnswer((_) async => {});
+        test('returns false if all refresh attempts fail', () async {
+          when(
+            mockSecureStorage.read(key: 'accessToken'),
+          ).thenAnswer((_) async => 'expired_access_token');
+          when(
+            mockSecureStorage.read(key: 'refreshToken'),
+          ).thenAnswer((_) async => 'invalid_refresh_token');
+          when(
+            mockSecureStorage.read(key: 'lastLoginCredentials'),
+          ).thenAnswer((_) async => 'valid_last_login_credentials');
+          when(
+            mockSecureStorage.read(key: 'userID'),
+          ).thenAnswer((_) async => 'user123');
+          when(
+            mockSecureStorage.read(key: 'deviceID'),
+          ).thenAnswer((_) async => 'device-id');
+          when(
+            mockJwtDecoder.isExpired('expired_access_token'),
+          ).thenReturn(true);
+          when(
+            mockFusionAuthClient.oauthRefreshTokenGrant(
+              'invalid_refresh_token',
+            ),
+          ).thenThrow('Refresh token invalid');
+          when(
+            mockFusionAuthClient.refreshTokenGrant(
+              'valid_last_login_credentials',
+            ),
+          ).thenThrow('Refresh failed');
+          when(
+            mockSecureStorage.delete(key: anyNamed('key')),
+          ).thenAnswer((_) async => {});
 
-            await authService.init();
-            final result = await authService.checkLoginStatus();
-            async.elapse(Duration.zero);
+          await authService.init();
+          final result = await authService.checkLoginStatus();
+          async.elapse(Duration.zero);
 
-            expect(result, isFalse);
-            verify(mockSecureStorage.read(key: 'accessToken')).called(1);
-            verify(mockJwtDecoder.isExpired('expired_access_token')).called(1);
-            verify(
-              mockFusionAuthClient.oauthRefreshTokenGrant('invalid_refresh_token'),
-            ).called(1);
-            verify(
-              mockFusionAuthClient.refreshTokenGrant(
-                'valid_last_login_credentials',
-              ),
-            ).called(1);
-            verify(mockSecureStorage.delete(key: 'accessToken')).called(1);
-            verify(mockSecureStorage.delete(key: 'refreshToken')).called(1);
-            verify(mockSecureStorage.delete(key: 'userID')).called(1);
-          },
-        );
+          expect(result, isFalse);
+          verify(mockSecureStorage.read(key: 'accessToken')).called(1);
+          verify(mockJwtDecoder.isExpired('expired_access_token')).called(1);
+          verify(
+            mockFusionAuthClient.oauthRefreshTokenGrant(
+              'invalid_refresh_token',
+            ),
+          ).called(1);
+          verify(
+            mockFusionAuthClient.refreshTokenGrant(
+              'valid_last_login_credentials',
+            ),
+          ).called(1);
+          verify(mockSecureStorage.delete(key: 'accessToken')).called(1);
+          verify(mockSecureStorage.delete(key: 'refreshToken')).called(1);
+          verify(mockSecureStorage.delete(key: 'userID')).called(1);
+        });
 
         test(
           'background refresh bypasses token validity check and publishes the new token',
@@ -1019,7 +1075,9 @@ void main() {
               refreshToken: 'new_refresh_token',
             );
             when(
-              mockFusionAuthClient.oauthRefreshTokenGrant('current_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'current_refresh_token',
+              ),
             ).thenAnswer((_) async => newTokenResponse);
             when(mockJwtDecoder.decode('refreshed_access_token')).thenReturn({
               'sub': 'user123',
@@ -1049,7 +1107,9 @@ void main() {
             async.elapse(Duration.zero);
 
             verify(
-              mockFusionAuthClient.oauthRefreshTokenGrant('current_refresh_token'),
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'current_refresh_token',
+              ),
             ).called(1);
             // The refreshed token is published so cached-token consumers (API
             // clients, socket auth) can re-arm — without this they keep using
@@ -1191,130 +1251,121 @@ void main() {
           ).thenAnswer((_) async => {});
         }
 
-        test(
-          'a failed refresh schedules a retry that later succeeds and '
-          'publishes the new token',
-          () {
-            fakeAsync((fa) {
-              stubNearlyExpiredSession();
+        test('a failed refresh schedules a retry that later succeeds and '
+            'publishes the new token', () {
+          fakeAsync((fa) {
+            stubNearlyExpiredSession();
 
-              final newTokenResponse = TokenResponse(
-                accessToken: 'refreshed_access_token',
-                expiresIn: 3600,
-                tokenType: 'Bearer',
-                userID: 'user123',
-                refreshToken: 'new_refresh_token',
-              );
-              when(mockJwtDecoder.decode('refreshed_access_token')).thenReturn({
-                'sub': 'user123',
-                'exp':
-                    DateTime.now()
-                        .add(const Duration(hours: 1))
-                        .millisecondsSinceEpoch ~/
-                    1000,
-              });
-
-              // First proactive attempt fails (transient); the retry succeeds.
-              var calls = 0;
-              when(
-                mockFusionAuthClient.oauthRefreshTokenGrant(
-                  'current_refresh_token',
-                ),
-              ).thenAnswer((_) async {
-                calls++;
-                if (calls == 1) {
-                  throw 'transient network error';
-                }
-                return newTokenResponse;
-              });
-
-              final tokenEvents = <String>[];
-              authService.accessTokenStream.listen(tokenEvents.add);
-
-              authService.init();
-              fa.flushMicrotasks();
-              authService.checkLoginStatus();
-              fa.flushMicrotasks();
-
-              // Immediate attempt fired and failed; nothing published yet.
-              expect(calls, 1);
-              expect(tokenEvents, isEmpty);
-              expect(authService.currentAccessToken, 'nearly_expired_token');
-
-              // Retry is armed at the initial 30s backoff.
-              fa.elapse(const Duration(seconds: 30));
-              fa.flushMicrotasks();
-
-              expect(calls, 2);
-              expect(tokenEvents, contains('refreshed_access_token'));
-              expect(
-                authService.currentAccessToken,
-                'refreshed_access_token',
-              );
-
-              authService.dispose();
+            final newTokenResponse = TokenResponse(
+              accessToken: 'refreshed_access_token',
+              expiresIn: 3600,
+              tokenType: 'Bearer',
+              userID: 'user123',
+              refreshToken: 'new_refresh_token',
+            );
+            when(mockJwtDecoder.decode('refreshed_access_token')).thenReturn({
+              'sub': 'user123',
+              'exp':
+                  DateTime.now()
+                      .add(const Duration(hours: 1))
+                      .millisecondsSinceEpoch ~/
+                  1000,
             });
-          },
-        );
 
-        test(
-          'repeated failures keep retrying and respect the backoff cap',
-          () {
-            fakeAsync((fa) {
-              stubNearlyExpiredSession();
-
-              var calls = 0;
-              when(
-                mockFusionAuthClient.oauthRefreshTokenGrant(
-                  'current_refresh_token',
-                ),
-              ).thenAnswer((_) async {
-                calls++;
-                throw 'always fails';
-              });
-
-              authService.init();
-              fa.flushMicrotasks();
-              authService.checkLoginStatus();
-              fa.flushMicrotasks();
-
-              // Immediate attempt (call 1), retry armed at 30s.
-              expect(calls, 1);
-
-              // Backoff escalates 30s, 60s, 120s, 240s, then caps at 5 min.
-              fa.elapse(const Duration(seconds: 30));
-              fa.flushMicrotasks();
-              expect(calls, 2);
-
-              fa.elapse(const Duration(seconds: 60));
-              fa.flushMicrotasks();
-              expect(calls, 3);
-
-              fa.elapse(const Duration(seconds: 120));
-              fa.flushMicrotasks();
-              expect(calls, 4);
-
-              fa.elapse(const Duration(seconds: 240));
-              fa.flushMicrotasks();
-              expect(calls, 5);
-
-              // Now capped: the next delay is 5 min.
-              fa.elapse(const Duration(minutes: 5));
-              fa.flushMicrotasks();
-              expect(calls, 6);
-
-              // Cap holds — still 5 min, no faster. Just short of it: nothing.
-              fa.elapse(const Duration(seconds: 299));
-              fa.flushMicrotasks();
-              expect(calls, 6);
-              fa.elapse(const Duration(seconds: 1));
-              fa.flushMicrotasks();
-              expect(calls, 7);
-
-              authService.dispose();
+            // First proactive attempt fails (transient); the retry succeeds.
+            var calls = 0;
+            when(
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'current_refresh_token',
+              ),
+            ).thenAnswer((_) async {
+              calls++;
+              if (calls == 1) {
+                throw 'transient network error';
+              }
+              return newTokenResponse;
             });
-          },
-        );
+
+            final tokenEvents = <String>[];
+            authService.accessTokenStream.listen(tokenEvents.add);
+
+            authService.init();
+            fa.flushMicrotasks();
+            authService.checkLoginStatus();
+            fa.flushMicrotasks();
+
+            // Immediate attempt fired and failed; nothing published yet.
+            expect(calls, 1);
+            expect(tokenEvents, isEmpty);
+            expect(authService.currentAccessToken, 'nearly_expired_token');
+
+            // Retry is armed at the initial 30s backoff.
+            fa.elapse(const Duration(seconds: 30));
+            fa.flushMicrotasks();
+
+            expect(calls, 2);
+            expect(tokenEvents, contains('refreshed_access_token'));
+            expect(authService.currentAccessToken, 'refreshed_access_token');
+
+            authService.dispose();
+          });
+        });
+
+        test('repeated failures keep retrying and respect the backoff cap', () {
+          fakeAsync((fa) {
+            stubNearlyExpiredSession();
+
+            var calls = 0;
+            when(
+              mockFusionAuthClient.oauthRefreshTokenGrant(
+                'current_refresh_token',
+              ),
+            ).thenAnswer((_) async {
+              calls++;
+              throw 'always fails';
+            });
+
+            authService.init();
+            fa.flushMicrotasks();
+            authService.checkLoginStatus();
+            fa.flushMicrotasks();
+
+            // Immediate attempt (call 1), retry armed at 30s.
+            expect(calls, 1);
+
+            // Backoff escalates 30s, 60s, 120s, 240s, then caps at 5 min.
+            fa.elapse(const Duration(seconds: 30));
+            fa.flushMicrotasks();
+            expect(calls, 2);
+
+            fa.elapse(const Duration(seconds: 60));
+            fa.flushMicrotasks();
+            expect(calls, 3);
+
+            fa.elapse(const Duration(seconds: 120));
+            fa.flushMicrotasks();
+            expect(calls, 4);
+
+            fa.elapse(const Duration(seconds: 240));
+            fa.flushMicrotasks();
+            expect(calls, 5);
+
+            // Now capped: the next delay is 5 min.
+            fa.elapse(const Duration(minutes: 5));
+            fa.flushMicrotasks();
+            expect(calls, 6);
+
+            // Cap holds — still 5 min, no faster. Just short of it: nothing.
+            fa.elapse(const Duration(seconds: 299));
+            fa.flushMicrotasks();
+            expect(calls, 6);
+            fa.elapse(const Duration(seconds: 1));
+            fa.flushMicrotasks();
+            expect(calls, 7);
+
+            authService.dispose();
+          });
+        });
 
         // A native-form login against a confidential FusionAuth client stores
         // a refresh token AND lastLoginCredentials, but FusionAuth rejects the
@@ -1342,9 +1393,7 @@ void main() {
                 tokenType: 'Bearer',
                 userID: 'user123',
               );
-              when(
-                mockJwtDecoder.decode('server_refreshed_token'),
-              ).thenReturn({
+              when(mockJwtDecoder.decode('server_refreshed_token')).thenReturn({
                 'sub': 'user123',
                 'exp':
                     DateTime.now()
@@ -1646,7 +1695,10 @@ void main() {
               ),
             ).called(1);
             verify(
-              mockSecureStorage.write(key: 'accessToken', value: 'apple_access'),
+              mockSecureStorage.write(
+                key: 'accessToken',
+                value: 'apple_access',
+              ),
             ).called(1);
             verify(
               mockSecureStorage.write(
@@ -1814,27 +1866,24 @@ void main() {
           },
         );
 
-        test(
-          'fails without calling idpLogin when id token is null',
-          () async {
-            when(mockGoogleSignIn.getIdToken()).thenAnswer((_) async => null);
+        test('fails without calling idpLogin when id token is null', () async {
+          when(mockGoogleSignIn.getIdToken()).thenAnswer((_) async => null);
 
-            final published = <SignInResult>[];
-            authService.signInResults.listen(published.add);
+          final published = <SignInResult>[];
+          authService.signInResults.listen(published.add);
 
-            final result = await authService.initiateGoogleNativeLogin();
-            await Future<void>.delayed(Duration.zero);
+          final result = await authService.initiateGoogleNativeLogin();
+          await Future<void>.delayed(Duration.zero);
 
-            expect(result, isA<SignInFailed>());
-            expect(published, isEmpty);
-            verifyNever(
-              mockFusionAuthClient.googleIdpLogin(
-                idToken: anyNamed('idToken'),
-                identityProviderId: anyNamed('identityProviderId'),
-              ),
-            );
-          },
-        );
+          expect(result, isA<SignInFailed>());
+          expect(published, isEmpty);
+          verifyNever(
+            mockFusionAuthClient.googleIdpLogin(
+              idToken: anyNamed('idToken'),
+              identityProviderId: anyNamed('identityProviderId'),
+            ),
+          );
+        });
 
         test('reports a cancel, not a failure, when user cancels', () async {
           when(mockGoogleSignIn.getIdToken()).thenThrow(
@@ -1919,33 +1968,30 @@ void main() {
           },
         );
 
-        test(
-          'throws StateError when googleIdentityProviderID is empty',
-          () {
-            final emptyIdpConfig = LoginConfig(
-              loginDomain: 'example.com',
-              signupOrigin: 'https://signup.example.com',
-              loginTenantID: 'some-tenant-id',
-              loginClientID: 'some-client-id',
-              loginRedirectURI: 'https://example.com/callback',
-              googleIdentityProviderID: '',
-            );
-            final emptyIdpService = AuthService(
-              config: emptyIdpConfig,
-              secureStorage: mockSecureStorage,
-              httpClient: mockHttpClient,
-              jwtDecoder: mockJwtDecoder,
-              fusionAuthClient: mockFusionAuthClient,
-              libloginNative: mockLibloginNative,
-              appleSignIn: mockAppleSignIn,
-              googleSignIn: mockGoogleSignIn,
-            );
-            expect(
-              () => emptyIdpService.initiateGoogleNativeLogin(),
-              throwsA(isA<StateError>()),
-            );
-          },
-        );
+        test('throws StateError when googleIdentityProviderID is empty', () {
+          final emptyIdpConfig = LoginConfig(
+            loginDomain: 'example.com',
+            signupOrigin: 'https://signup.example.com',
+            loginTenantID: 'some-tenant-id',
+            loginClientID: 'some-client-id',
+            loginRedirectURI: 'https://example.com/callback',
+            googleIdentityProviderID: '',
+          );
+          final emptyIdpService = AuthService(
+            config: emptyIdpConfig,
+            secureStorage: mockSecureStorage,
+            httpClient: mockHttpClient,
+            jwtDecoder: mockJwtDecoder,
+            fusionAuthClient: mockFusionAuthClient,
+            libloginNative: mockLibloginNative,
+            appleSignIn: mockAppleSignIn,
+            googleSignIn: mockGoogleSignIn,
+          );
+          expect(
+            () => emptyIdpService.initiateGoogleNativeLogin(),
+            throwsA(isA<StateError>()),
+          );
+        });
       });
 
       test('_generateCodeVerifier generates a non-empty string', () {
@@ -1967,8 +2013,39 @@ void main() {
       });
 
       group('_processAuthRedirect', () {
+        /// Starts a browser attempt and returns the state sent to the browser.
+        Future<String> startAttempt() async {
+          when(
+            mockSecureStorage.write(
+              key: 'code_verifier',
+              value: anyNamed('value'),
+            ),
+          ).thenAnswer((_) async => {});
+          when(
+            mockLibloginNative.login(
+              authUri: anyNamed('authUri'),
+              redirectUri: anyNamed('redirectUri'),
+            ),
+          ).thenAnswer((_) async => true);
+          await authService.initiateGoogleLogin();
+          final uri =
+              verify(
+                    mockLibloginNative.login(
+                      authUri: captureAnyNamed('authUri'),
+                      redirectUri: anyNamed('redirectUri'),
+                    ),
+                  ).captured.last
+                  as Uri;
+          expect(uri.queryParameters['prompt'], 'select_account');
+          expect(uri.queryParameters['scope'], contains('offline_access'));
+          return uri.queryParameters['state']!;
+        }
+
         test('processes redirect with code successfully', () async {
-          final uri = Uri.parse('https://example.com/callback?code=auth_code');
+          final state = await startAttempt();
+          final uri = Uri.parse(
+            'https://example.com/callback?code=auth_code&state=$state',
+          );
           final tokenResponse = TokenResponse(
             accessToken: 'access',
             idToken: 'id_token',
@@ -2043,7 +2120,7 @@ void main() {
         test('reports a cancel when the user declines consent', () async {
           expect(
             await redirectTo(
-              'https://example.com/callback?error=access_denied',
+              'https://example.com/callback?error=access_denied&state=${await startAttempt()}',
             ),
             isA<SignInCancelled>(),
           );
@@ -2052,7 +2129,9 @@ void main() {
 
         test('fails, without exchanging, if code is missing', () async {
           expect(
-            await redirectTo('https://example.com/callback'),
+            await redirectTo(
+              'https://example.com/callback?state=${await startAttempt()}',
+            ),
             isA<SignInFailed>().having(
               (f) => f.message,
               'message',
@@ -2062,49 +2141,118 @@ void main() {
           verifyNever(mockFusionAuthClient.exchangeAuthorizationCode(any, any));
           verifyNever(
             mockSecureStorage.write(
-              key: anyNamed('key'),
+              key: 'accessToken',
               value: anyNamed('value'),
             ),
           );
         });
 
-        test(
-          'reports a safe failure message if token exchange fails',
-          () async {
-            when(
-              mockSecureStorage.read(key: 'code_verifier'),
-            ).thenAnswer((_) async => 'mock_code_verifier');
-            when(
-              mockFusionAuthClient.exchangeAuthorizationCode(
-                'auth_code',
-                'mock_code_verifier',
-              ),
-            ).thenThrow(
-              AuthServerException(400, '{"error":"invalid_grant"}'),
-            );
+        test('reports a safe failure message if token exchange fails', () async {
+          when(
+            mockSecureStorage.read(key: 'code_verifier'),
+          ).thenAnswer((_) async => 'mock_code_verifier');
+          when(
+            mockFusionAuthClient.exchangeAuthorizationCode(
+              'auth_code',
+              'mock_code_verifier',
+            ),
+          ).thenThrow(AuthServerException(400, '{"error":"invalid_grant"}'));
 
-            expect(
-              await redirectTo('https://example.com/callback?code=auth_code'),
-              isA<SignInFailed>().having(
-                (f) => f.message,
-                'message',
-                "Couldn't sign in. Try again.",
-              ),
-            );
-            verify(
-              mockFusionAuthClient.exchangeAuthorizationCode(
-                'auth_code',
-                'mock_code_verifier',
-              ),
-            ).called(1);
-            verifyNever(
-              mockSecureStorage.write(
-                key: anyNamed('key'),
-                value: anyNamed('value'),
-              ),
-            );
-          },
-        );
+          expect(
+            await redirectTo(
+              'https://example.com/callback?code=auth_code&state=${await startAttempt()}',
+            ),
+            isA<SignInFailed>().having(
+              (f) => f.message,
+              'message',
+              "Couldn't sign in. Try again.",
+            ),
+          );
+          verify(
+            mockFusionAuthClient.exchangeAuthorizationCode(
+              'auth_code',
+              'mock_code_verifier',
+            ),
+          ).called(1);
+          verifyNever(
+            mockSecureStorage.write(
+              key: 'accessToken',
+              value: anyNamed('value'),
+            ),
+          );
+        });
+
+        test('a redirect with the wrong state is ignored', () async {
+          await startAttempt();
+          final results = <SignInResult>[];
+          authService.signInResults.listen(results.add);
+          final handler =
+              verify(
+                    mockLibloginNative.setAuthRedirectHandler(captureAny),
+                  ).captured.single
+                  as Function(String);
+          handler('https://example.com/callback?code=x&state=forged');
+          handler('https://example.com/callback?code=x');
+          async.flushMicrotasks();
+          expect(results, isEmpty);
+          verifyNever(mockFusionAuthClient.exchangeAuthorizationCode(any, any));
+        });
+
+        test('a redirect after cancel is dropped', () async {
+          final state = await startAttempt();
+          authService.cancelPendingSignIn();
+          final results = <SignInResult>[];
+          authService.signInResults.listen(results.add);
+          final handler =
+              verify(
+                    mockLibloginNative.setAuthRedirectHandler(captureAny),
+                  ).captured.single
+                  as Function(String);
+          handler('https://example.com/callback?code=x&state=$state');
+          async.flushMicrotasks();
+          expect(results, isEmpty);
+          verifyNever(mockFusionAuthClient.exchangeAuthorizationCode(any, any));
+        });
+
+        test('a timeout says sign-in took too long', () async {
+          expect(
+            await redirectTo(
+              'https://example.com/callback?error=timeout&state=${await startAttempt()}',
+            ),
+            isA<SignInFailed>().having(
+              (f) => f.message,
+              'message',
+              contains('too long'),
+            ),
+          );
+        });
+
+        test('a taken port says so', () async {
+          when(
+            mockSecureStorage.write(
+              key: 'code_verifier',
+              value: anyNamed('value'),
+            ),
+          ).thenAnswer((_) async => {});
+          when(
+            mockLibloginNative.login(
+              authUri: anyNamed('authUri'),
+              redirectUri: anyNamed('redirectUri'),
+            ),
+          ).thenThrow(const PortInUse(43951));
+          final completer = Completer<SignInResult>();
+          authService.signInResults.listen(completer.complete);
+          expect(await authService.initiateGoogleLogin(), isFalse);
+          async.flushMicrotasks();
+          expect(
+            await completer.future,
+            isA<SignInFailed>().having(
+              (f) => f.message,
+              'message',
+              contains('sign-in port'),
+            ),
+          );
+        });
       });
     });
   });

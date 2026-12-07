@@ -32,6 +32,126 @@ void main() {
       );
     });
 
+    group('oauthRefreshTokenGrant', () {
+      final tokenUri = Uri.parse('https://example.com/oauth2/token');
+      final jwtUri = Uri.parse('https://example.com/api/jwt/refresh');
+
+      test('falls back to /api/jwt/refresh on invalid_client', () async {
+        when(
+          mockHttpClient.post(
+            tokenUri,
+            headers: anyNamed('headers'),
+            body: anyNamed('body'),
+          ),
+        ).thenAnswer(
+          (_) async => http.Response('{"error":"invalid_client"}', 401),
+        );
+        when(
+          mockHttpClient.post(
+            jwtUri,
+            headers: anyNamed('headers'),
+            body: anyNamed('body'),
+          ),
+        ).thenAnswer(
+          (_) async => http.Response(
+            '{"token":"new_access","refreshToken":"new_rt"}',
+            200,
+          ),
+        );
+
+        final t = await fusionAuthClient.oauthRefreshTokenGrant('rt');
+        expect(t.accessToken, 'new_access');
+        expect(t.refreshToken, 'new_rt');
+        final body =
+            verify(
+                  mockHttpClient.post(
+                    jwtUri,
+                    headers: anyNamed('headers'),
+                    body: captureAnyNamed('body'),
+                  ),
+                ).captured.single
+                as String;
+        expect(json.decode(body), {'refreshToken': 'rt'});
+      });
+
+      test('a dead token on the fallback reads as invalid_grant', () async {
+        when(
+          mockHttpClient.post(
+            tokenUri,
+            headers: anyNamed('headers'),
+            body: anyNamed('body'),
+          ),
+        ).thenAnswer(
+          (_) async => http.Response('{"error":"invalid_client"}', 401),
+        );
+        when(
+          mockHttpClient.post(
+            jwtUri,
+            headers: anyNamed('headers'),
+            body: anyNamed('body'),
+          ),
+        ).thenAnswer((_) async => http.Response('', 404));
+
+        expect(
+          fusionAuthClient.oauthRefreshTokenGrant('rt'),
+          throwsA(
+            isA<AuthServerException>()
+                .having((e) => e.statusCode, 'status', 400)
+                .having((e) => e.body, 'body', contains('invalid_grant')),
+          ),
+        );
+      });
+
+      test(
+        'invalid_grant on the token route does not try the fallback',
+        () async {
+          when(
+            mockHttpClient.post(
+              tokenUri,
+              headers: anyNamed('headers'),
+              body: anyNamed('body'),
+            ),
+          ).thenAnswer(
+            (_) async => http.Response('{"error":"invalid_grant"}', 400),
+          );
+
+          await expectLater(
+            fusionAuthClient.oauthRefreshTokenGrant('rt'),
+            throwsA(anything),
+          );
+          verifyNever(
+            mockHttpClient.post(
+              jwtUri,
+              headers: anyNamed('headers'),
+              body: anyNamed('body'),
+            ),
+          );
+        },
+      );
+    });
+
+    test('revokeRefreshToken posts the token to /login/logout', () async {
+      final uri = Uri.parse('https://signup.example.com/login/logout');
+      when(
+        mockHttpClient.post(
+          uri,
+          headers: anyNamed('headers'),
+          body: anyNamed('body'),
+        ),
+      ).thenAnswer((_) async => http.Response('', 200));
+      await fusionAuthClient.revokeRefreshToken('rt');
+      final body =
+          verify(
+                mockHttpClient.post(
+                  uri,
+                  headers: anyNamed('headers'),
+                  body: captureAnyNamed('body'),
+                ),
+              ).captured.single
+              as String;
+      expect(json.decode(body), {'refreshToken': 'rt'});
+    });
+
     test('login returns LoginResponse on success', () async {
       final mockResponse = {
         'access_token': 'mock_access_token',
@@ -98,12 +218,13 @@ void main() {
 
       final body = json.decode(
         verify(
-          mockHttpClient.post(
-            any,
-            headers: anyNamed('headers'),
-            body: captureAnyNamed('body'),
-          ),
-        ).captured.single as String,
+              mockHttpClient.post(
+                any,
+                headers: anyNamed('headers'),
+                body: captureAnyNamed('body'),
+              ),
+            ).captured.single
+            as String,
       );
       expect(body['device'], {'name': 'Chrome on Windows', 'type': 'BROWSER'});
     });
@@ -453,12 +574,13 @@ void main() {
 
         final body = json.decode(
           verify(
-            mockHttpClient.post(
-              any,
-              headers: anyNamed('headers'),
-              body: captureAnyNamed('body'),
-            ),
-          ).captured.single as String,
+                mockHttpClient.post(
+                  any,
+                  headers: anyNamed('headers'),
+                  body: captureAnyNamed('body'),
+                ),
+              ).captured.single
+              as String,
         );
         expect(body['metaData'], {
           'device': {'name': 'Pixel 8', 'type': 'MOBILE'},

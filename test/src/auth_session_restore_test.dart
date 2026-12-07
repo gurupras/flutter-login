@@ -146,44 +146,53 @@ void main() {
   }
 
   group('restoreSession', () {
-    test('an expired token is still a session, and nothing waits on the server',
-        () async {
-      storeSession();
-      final hanging = Completer<TokenResponse>();
-      when(client.oauthRefreshTokenGrant(any))
-          .thenAnswer((_) => hanging.future);
+    test(
+      'an expired token is still a session, and nothing waits on the server',
+      () async {
+        storeSession();
+        final hanging = Completer<TokenResponse>();
+        when(
+          client.oauthRefreshTokenGrant(any),
+        ).thenAnswer((_) => hanging.future);
 
-      expect(await service.restoreSession(), isTrue);
+        expect(await service.restoreSession(), isTrue);
 
-      expect(service.decodedAccessToken?.sub, 'a');
-      expect(service.currentAccessToken, 'a:$_expired');
-      expect(storage.values['refreshToken'], 'refresh-a');
-    });
+        expect(service.decodedAccessToken?.sub, 'a');
+        expect(service.currentAccessToken, 'a:$_expired');
+        expect(storage.values['refreshToken'], 'refresh-a');
+      },
+    );
 
     test('nothing stored is no session', () async {
       expect(await service.restoreSession(), isFalse);
       verifyNever(client.oauthRefreshTokenGrant(any));
     });
 
-    test('an unreadable token with a stored user id keeps the account known',
-        () async {
-      storeSession(access: 'bad');
-      when(client.oauthRefreshTokenGrant(any))
-          .thenAnswer((_) => Completer<TokenResponse>().future);
+    test(
+      'an unreadable token with a stored user id keeps the account known',
+      () async {
+        storeSession(access: 'bad');
+        when(
+          client.oauthRefreshTokenGrant(any),
+        ).thenAnswer((_) => Completer<TokenResponse>().future);
 
-      expect(await service.restoreSession(), isTrue);
-      expect(service.decodedAccessToken?.sub, 'a');
-    });
+        expect(await service.restoreSession(), isTrue);
+        expect(service.decodedAccessToken?.sub, 'a');
+      },
+    );
 
-    test('a missing access token with a stored user id keeps the account known',
-        () async {
-      storeSession(access: null);
-      when(client.oauthRefreshTokenGrant(any))
-          .thenAnswer((_) async => _tokens('a'));
+    test(
+      'a missing access token with a stored user id keeps the account known',
+      () async {
+        storeSession(access: null);
+        when(
+          client.oauthRefreshTokenGrant(any),
+        ).thenAnswer((_) async => _tokens('a'));
 
-      expect(await service.restoreSession(), isTrue);
-      expect(service.decodedAccessToken?.sub, 'a');
-    });
+        expect(await service.restoreSession(), isTrue);
+        expect(service.decodedAccessToken?.sub, 'a');
+      },
+    );
 
     test('a refused background renewal deletes nothing and stops retrying', () {
       fakeAsync((fa) {
@@ -207,25 +216,35 @@ void main() {
   });
 
   group('refreshNow', () {
-    Future<void> restored({String? credentials, String? refresh = 'refresh-a'}) async {
-      storeSession(access: 'a:$_tenDays', refresh: refresh, credentials: credentials);
+    Future<void> restored({
+      String? credentials,
+      String? refresh = 'refresh-a',
+    }) async {
+      storeSession(
+        access: 'a:$_tenDays',
+        refresh: refresh,
+        credentials: credentials,
+      );
       await service.restoreSession();
     }
 
-    test('stores and publishes a new token, even when the old one is valid',
-        () async {
-      await restored();
-      when(client.oauthRefreshTokenGrant('refresh-a'))
-          .thenAnswer((_) async => _tokens('a'));
-      final published = <String>[];
-      service.accessTokenStream.listen(published.add);
+    test(
+      'stores and publishes a new token, even when the old one is valid',
+      () async {
+        await restored();
+        when(
+          client.oauthRefreshTokenGrant('refresh-a'),
+        ).thenAnswer((_) async => _tokens('a'));
+        final published = <String>[];
+        service.accessTokenStream.listen(published.add);
 
-      expect(await service.refreshNow(), RefreshOutcome.renewed);
-      await pumpEventQueue();
+        expect(await service.refreshNow(), RefreshOutcome.renewed);
+        await pumpEventQueue();
 
-      expect(published, ['a:$_tenDays']);
-      verify(client.oauthRefreshTokenGrant('refresh-a')).called(1);
-    });
+        expect(published, ['a:$_tenDays']);
+        verify(client.oauthRefreshTokenGrant('refresh-a')).called(1);
+      },
+    );
 
     test('only invalid_grant from the token route is a refusal', () async {
       await restored(credentials: 'blob');
@@ -240,7 +259,10 @@ void main() {
       ('a server fault', AuthServerException(503, 'down')),
       ('rate limiting', AuthServerException(429, 'slow down')),
       ('a 400 that is not JSON', AuthServerException(400, 'Failed')),
-      ('a 400 with another error', AuthServerException(400, '{"error":"invalid_request"}')),
+      (
+        'a 400 with another error',
+        AuthServerException(400, '{"error":"invalid_request"}'),
+      ),
       ('a 401', AuthServerException(401, '{"error":"invalid_client"}')),
       ('a bad reply', const FormatException('html')),
     ]) {
@@ -259,8 +281,9 @@ void main() {
         storeSession(access: 'a:$_tenDays');
         service.restoreSession();
         fa.flushMicrotasks();
-        when(client.oauthRefreshTokenGrant(any))
-            .thenAnswer((_) => Completer<TokenResponse>().future);
+        when(
+          client.oauthRefreshTokenGrant(any),
+        ).thenAnswer((_) => Completer<TokenResponse>().future);
 
         RefreshOutcome? outcome;
         service.refreshNow().then((o) => outcome = o);
@@ -271,15 +294,18 @@ void main() {
       });
     });
 
-    test('no refresh token uses the server-side route, whose 400 proves nothing',
-        () async {
-      await restored(refresh: null, credentials: 'blob');
-      when(client.refreshTokenGrant(any))
-          .thenThrow(AuthServerException(400, 'Failed'));
+    test(
+      'no refresh token uses the server-side route, whose 400 proves nothing',
+      () async {
+        await restored(refresh: null, credentials: 'blob');
+        when(
+          client.refreshTokenGrant(any),
+        ).thenThrow(AuthServerException(400, 'Failed'));
 
-      expect(await service.refreshNow(), RefreshOutcome.noPath);
-      expect(storage.values['lastLoginCredentials'], 'blob');
-    });
+        expect(await service.refreshNow(), RefreshOutcome.noPath);
+        expect(storage.values['lastLoginCredentials'], 'blob');
+      },
+    );
 
     test('no credentials at all is no path', () async {
       await restored(refresh: null);
@@ -314,39 +340,44 @@ void main() {
       expect(service.currentAccessToken, isNull);
     });
 
-    test('a refusal that outlives a sign-in says nothing about the new session',
-        () async {
-      await restored();
-      final reply = Completer<TokenResponse>();
-      when(client.oauthRefreshTokenGrant(any)).thenAnswer((_) => reply.future);
-      when(
-        client.login(
-          username: anyNamed('username'),
-          password: anyNamed('password'),
-          scope: anyNamed('scope'),
-          lastLoginCredentials: anyNamed('lastLoginCredentials'),
-        ),
-      ).thenAnswer(
-        (_) async => LoginResponse.fromJson({
-          'access_token': 'b:$_tenDays',
-          'refresh_token': 'refresh-b',
-          'expires_in': _tenDays,
-          'token_type': 'Bearer',
-        }),
-      );
+    test(
+      'a refusal that outlives a sign-in says nothing about the new session',
+      () async {
+        await restored();
+        final reply = Completer<TokenResponse>();
+        when(
+          client.oauthRefreshTokenGrant(any),
+        ).thenAnswer((_) => reply.future);
+        when(
+          client.login(
+            username: anyNamed('username'),
+            password: anyNamed('password'),
+            scope: anyNamed('scope'),
+            lastLoginCredentials: anyNamed('lastLoginCredentials'),
+          ),
+        ).thenAnswer(
+          (_) async => LoginResponse.fromJson({
+            'access_token': 'b:$_tenDays',
+            'refresh_token': 'refresh-b',
+            'expires_in': _tenDays,
+            'token_type': 'Bearer',
+          }),
+        );
 
-      final refresh = service.refreshNow();
-      await service.login('b@example.com', 'pw');
-      reply.completeError(_deadLogin);
+        final refresh = service.refreshNow();
+        await service.login('b@example.com', 'pw');
+        reply.completeError(_deadLogin);
 
-      expect(await refresh, RefreshOutcome.superseded);
-      expect(storage.values['refreshToken'], 'refresh-b');
-    });
+        expect(await refresh, RefreshOutcome.superseded);
+        expect(storage.values['refreshToken'], 'refresh-b');
+      },
+    );
 
     test('a refresh naming another account is discarded', () async {
       await restored();
-      when(client.oauthRefreshTokenGrant(any))
-          .thenAnswer((_) async => _tokens('b'));
+      when(
+        client.oauthRefreshTokenGrant(any),
+      ).thenAnswer((_) async => _tokens('b'));
 
       expect(await service.refreshNow(), RefreshOutcome.unreachable);
       expect(storage.values['accessToken'], 'a:$_tenDays');
@@ -354,35 +385,43 @@ void main() {
   });
 
   group('moving tokens by hand', () {
-    test('a refresh running when the swap begins cannot overwrite it', () async {
-      storeSession(access: 'a:$_tenDays');
-      await service.restoreSession();
-      final reply = Completer<TokenResponse>();
-      when(client.oauthRefreshTokenGrant(any)).thenAnswer((_) => reply.future);
+    test(
+      'a refresh running when the swap begins cannot overwrite it',
+      () async {
+        storeSession(access: 'a:$_tenDays');
+        await service.restoreSession();
+        final reply = Completer<TokenResponse>();
+        when(
+          client.oauthRefreshTokenGrant(any),
+        ).thenAnswer((_) => reply.future);
 
-      final refresh = service.refreshNow();
-      await service.beginSessionChange();
-      storage.values['accessToken'] = 'b:$_tenDays';
-      storage.values['refreshToken'] = 'refresh-b';
-      storage.values['userID'] = 'b';
-      reply.complete(_tokens('a', refresh: 'late'));
+        final refresh = service.refreshNow();
+        await service.beginSessionChange();
+        storage.values['accessToken'] = 'b:$_tenDays';
+        storage.values['refreshToken'] = 'refresh-b';
+        storage.values['userID'] = 'b';
+        reply.complete(_tokens('a', refresh: 'late'));
 
-      expect(await refresh, RefreshOutcome.superseded);
-      expect(storage.values['refreshToken'], 'refresh-b');
-      await service.restoreSession();
-      expect(service.decodedAccessToken?.sub, 'b');
-    });
+        expect(await refresh, RefreshOutcome.superseded);
+        expect(storage.values['refreshToken'], 'refresh-b');
+        await service.restoreSession();
+        expect(service.decodedAccessToken?.sub, 'b');
+      },
+    );
 
-    test('tokens stored elsewhere are adopted, unchanged ones are not', () async {
-      storeSession(access: 'a:$_tenDays');
-      await service.restoreSession();
+    test(
+      'tokens stored elsewhere are adopted, unchanged ones are not',
+      () async {
+        storeSession(access: 'a:$_tenDays');
+        await service.restoreSession();
 
-      expect(await service.adoptStoredSessionIfChanged(), isFalse);
+        expect(await service.adoptStoredSessionIfChanged(), isFalse);
 
-      storage.values['accessToken'] = 'a:${_tenDays + 1}';
-      expect(await service.adoptStoredSessionIfChanged(), isTrue);
-      expect(service.currentAccessToken, 'a:${_tenDays + 1}');
-    });
+        storage.values['accessToken'] = 'a:${_tenDays + 1}';
+        expect(await service.adoptStoredSessionIfChanged(), isTrue);
+        expect(service.currentAccessToken, 'a:${_tenDays + 1}');
+      },
+    );
 
     test('the last outcome is remembered until the session changes', () async {
       storeSession(access: 'a:$_tenDays');
@@ -398,31 +437,36 @@ void main() {
   });
 
   group('a sign-in replaces the whole slot', () {
-    test('keys the new session lacks do not survive from the old account',
-        () async {
-      storeSession(access: 'a:$_tenDays', credentials: 'a-blob');
-      storage.values['email'] = 'a@example.com';
-      storage.values['idToken'] = 'a-id';
-      await service.init();
-      await service.restoreSession();
-      when(google.getIdToken()).thenAnswer((_) async => 'google-id');
-      when(
-        client.googleIdpLogin(
-          idToken: anyNamed('idToken'),
-          identityProviderId: anyNamed('identityProviderId'),
-        ),
-      ).thenAnswer((_) async => _tokens('b', refresh: 'refresh-b'));
+    test(
+      'keys the new session lacks do not survive from the old account',
+      () async {
+        storeSession(access: 'a:$_tenDays', credentials: 'a-blob');
+        storage.values['email'] = 'a@example.com';
+        storage.values['idToken'] = 'a-id';
+        await service.init();
+        await service.restoreSession();
+        when(google.getIdToken()).thenAnswer((_) async => 'google-id');
+        when(
+          client.googleIdpLogin(
+            idToken: anyNamed('idToken'),
+            identityProviderId: anyNamed('identityProviderId'),
+          ),
+        ).thenAnswer((_) async => _tokens('b', refresh: 'refresh-b'));
 
-      expect(await service.initiateGoogleNativeLogin(), isA<SignInSucceeded>());
+        expect(
+          await service.initiateGoogleNativeLogin(),
+          isA<SignInSucceeded>(),
+        );
 
-      expect(storage.values['accessToken'], 'b:$_tenDays');
-      expect(storage.values['refreshToken'], 'refresh-b');
-      expect(storage.values['userID'], 'b');
-      expect(storage.values.containsKey('lastLoginCredentials'), isFalse);
-      expect(storage.values.containsKey('idToken'), isFalse);
-      expect(storage.values.containsKey('email'), isFalse);
-      expect(service.lastLoginCredentials, isNull);
-    });
+        expect(storage.values['accessToken'], 'b:$_tenDays');
+        expect(storage.values['refreshToken'], 'refresh-b');
+        expect(storage.values['userID'], 'b');
+        expect(storage.values.containsKey('lastLoginCredentials'), isFalse);
+        expect(storage.values.containsKey('idToken'), isFalse);
+        expect(storage.values.containsKey('email'), isFalse);
+        expect(service.lastLoginCredentials, isNull);
+      },
+    );
   });
 
   group('backing out of a sign-in', () {
@@ -494,14 +538,31 @@ void main() {
     });
 
     test('a browser sign-in with nothing cancelled still lands', () async {
-      storage.values['code_verifier'] = 'verifier';
-      when(client.exchangeAuthorizationCode(any, any))
-          .thenAnswer((_) async => _tokens('b', refresh: 'refresh-b'));
+      when(
+        native.login(
+          authUri: anyNamed('authUri'),
+          redirectUri: anyNamed('redirectUri'),
+        ),
+      ).thenAnswer((_) async => true);
+      when(
+        client.exchangeAuthorizationCode(any, any),
+      ).thenAnswer((_) async => _tokens('b', refresh: 'refresh-b'));
       final handler =
           verify(native.setAuthRedirectHandler(captureAny)).captured.single
-              as Future<void> Function(String);
+              as Future<bool> Function(String);
 
-      await handler('https://example.com/callback?code=fresh');
+      await service.initiateGoogleLogin();
+      final authUri =
+          verify(
+                native.login(
+                  authUri: captureAnyNamed('authUri'),
+                  redirectUri: anyNamed('redirectUri'),
+                ),
+              ).captured.single
+              as Uri;
+      final state = authUri.queryParameters['state'];
+
+      await handler('https://example.com/callback?code=fresh&state=$state');
 
       expect(storage.values['refreshToken'], 'refresh-b');
     });
