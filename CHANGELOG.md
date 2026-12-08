@@ -1,3 +1,8 @@
+## 0.22.1
+
+- Fix: with the sign-in callback port taken, the login form said "Couldn't
+  open the sign-in page" instead of naming the port.
+
 ## 0.22.0
 
 - Browser sign-in checks the `state` it sent, and ignores a redirect that

@@ -137,9 +137,16 @@ class LoginPage extends StatelessWidget {
             return _formReply(await authService.initiateGoogleNativeLogin());
           }
           // The browser flow finishes later; its outcome is shown by
-          // _RedirectFailureMessenger, not through this return value.
+          // _RedirectFailureMessenger, not through this return value. A start
+          // that already published why it failed (the callback port is taken)
+          // must not be covered by a second, vaguer message here.
+          var explained = false;
+          final results = authService.signInResults.listen((result) {
+            if (result is SignInFailed) explained = true;
+          });
           final launched = await authService.initiateGoogleLogin();
-          return launched ? null : _couldNotOpenSignIn;
+          unawaited(results.cancel());
+          return launched || explained ? null : _couldNotOpenSignIn;
         },
       ),
     ];

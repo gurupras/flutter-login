@@ -345,6 +345,18 @@ void main() {
       expect(google.errorsToExcludeFromErrorMessage, isNot(contains(error)));
     });
 
+    testWidgets('web Google leaves a published failure as the only message', (
+      tester,
+    ) async {
+      stubAuthService(useNativeGoogle: false);
+      when(mockAuthService.initiateGoogleLogin()).thenAnswer((_) async {
+        signInResults.add(const SignInFailed('The port is taken.'));
+        return false;
+      });
+      final google = await providerNamed(tester, 'Continue with Google');
+      expect(await google.callback(), isNull);
+    });
+
     testWidgets('Apple reports no error when sign-in succeeds', (tester) async {
       stubAuthService(appleIdentityProviderID: 'apple-idp');
       when(
