@@ -67,6 +67,15 @@ To handle the authentication redirect (e.g., after Google login), you must confi
     </array>
     ```
 
+#### Linux and Windows
+
+No native set-up. Give `loginRedirectURI` an address on this machine with a
+port, such as `http://127.0.0.1:43943/oauth2/callback`. The app's listener
+answers exactly the address you configure, port and path, so register that
+same address with your sign-in server. An address that is not `http`, not to
+`127.0.0.1` or `localhost`, or has no port is refused when `AuthService` is
+created.
+
 ## Usage
 
 ### 1. Initialize Configuration
@@ -123,8 +132,9 @@ LoginPage(title: 'My App Login')
 
 By default this renders the email/password form plus a Google social button
 (using the `googleIdentityProviderID` from your `LoginConfig`). If
-`appleIdentityProviderID` is also set, an Apple button is rendered alongside it
-using the official Apple-branded button style from `sign_in_button`.
+`appleIdentityProviderID` is also set, an Apple button is rendered alongside it,
+the same size as the Google button: black with a white logo and label in every
+theme, with a thin outline on a dark card.
 
 #### Sign in with Apple
 

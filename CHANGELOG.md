@@ -1,3 +1,59 @@
+## 0.23.0 (2026-12-12)
+
+- The default Apple button is black with a white logo and label, in light and
+  dark themes. On a dark card it keeps the thin outline the Google button has,
+  so its edge still shows. The Google button is unchanged. Needs flutter_login's
+  `LoginProvider.backgroundColor` and `foregroundColor`.
+- A sign-in or renewal is used at once and saved after. A save that fails no
+  longer loses the session: it is retried (after `repairStorage`, if given) with
+  a growing delay, and `saveState` says it is not saved. A locked store is
+  never retried or repaired on its own; `retrySave()` is for a person pressing
+  "Try again".
+- New `storageLocked` probe on `AuthService`: a callback that says whether the
+  store really is locked. Platform storage plugins report every failure as a
+  lock, so without it a broken connection to the store (repaired once, then
+  retried) is held back like a locked one, and a really locked store is
+  repaired for nothing. Null or an unknown answer means "not locked".
+- `checkLoginStatus()` is now `restoreSession()`: it never deletes a session
+  and never waits on the server. Starting offline keeps the sign-in.
+- `logout()` forgets the session in memory first and never throws. With a
+  `signOutMarker`, tokens a failed delete left behind are never restored.
+- A store that cannot be read at start-up is `lastFailure` (step
+  `startupRead`); `AuthBloc` shows it as `AuthError`, not a sign-out. `init()`
+  no longer throws.
+- The browser sign-in keeps its PKCE verifier in memory, not in the store.
+- `AuthBloc` publishes a finished sign-in from memory instead of reading it
+  back from the store.
+- New: `lastFailure`, `events` / `recentEvents` (every renewal, save and
+  delete, with known safe messages), `FailureClassifier`, and
+  `nextRenewalAttempt` (when a failed renewal is tried again).
+- A token that already looks due when it arrives re-arms a renewal retry
+  instead of leaving nothing scheduled.
+- Breaking: `LoginPage.leading` is replaced by `LoginPage.exit`, a
+  `LoginPageExit.back` or `LoginPageExit.cancel` the opener chooses. The page
+  draws it as one top bar in the platform's form (`LoginPageExitBar`): chevron
+  and previous page name or "Cancel" on Apple platforms, arrow or close X
+  elsewhere. Needs flutter_login's `topBar`.
+- Desktop (Linux, Windows): `loginRedirectURI` is the local listener's only
+  setting. It answers exactly that port and path, so register that same
+  address with your sign-in server. Needs the liblogin_native after 0.6.0,
+  which fixed its listener to `/oauth-callback` whatever the address said.
+- Desktop: `AuthService` now throws an `ArgumentError` naming
+  `LoginConfig.loginRedirectURI` when that address is not `http`, not to
+  `127.0.0.1` or `localhost`, or has no port, instead of a sign-in that times
+  out. Phones, macOS and the web are not checked.
+- Logging: every message now starts `[liblogin:AuthService]` in its own text
+  (it was a printer prefix, which `Logger.addLogListener` never saw), and the
+  logger passes no filter or output, so the app chooses what is kept with
+  `Logger.defaultFilter` and `Logger.defaultOutput`. Each step of a sign-in
+  is a debug line: started, browser opened, hand-back received, refused and
+  why, accepted, cancelled, timed out, finished. Problems stay warnings and
+  errors.
+- Logging leaks closed: Google and Apple sign-ins and password reset wrote
+  the full email, and a browser that would not open wrote the whole sign-in
+  address with its state. Emails are now cut to `g***@example.com`, addresses
+  lose their query, and caught errors are named by type only.
+
 ## 0.22.1
 
 - Fix: with the sign-in callback port taken, the login form said "Couldn't
