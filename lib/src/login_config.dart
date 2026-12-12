@@ -30,6 +30,12 @@ class LoginConfig {
   final String signupOrigin;
   final String loginTenantID;
   final String loginClientID;
+
+  /// Where the sign-in server sends the browser back. On Linux and Windows
+  /// this one address is the whole set-up of the local listener: it answers
+  /// exactly this port and path on this machine and nothing else, so register
+  /// this same address with your sign-in server. There it must be `http`, to
+  /// `127.0.0.1` or `localhost`, with a port ([desktopRedirectProblem]).
   final String loginRedirectURI;
   final String googleIdentityProviderID;
 
@@ -94,4 +100,23 @@ class LoginConfig {
     this.appID,
     this.describeDevice,
   });
+
+  /// What is wrong with [address] as the return address of a Linux or Windows
+  /// app, in plain words, or null when the local listener can serve it.
+  /// Phones and the web use other kinds of address and are never checked.
+  static String? desktopRedirectProblem(String address) {
+    final uri = Uri.tryParse(address);
+    if (uri == null) return 'it is not an address';
+    if (uri.scheme != 'http') {
+      return 'it must start with http://, because the app listens on this '
+          'machine without a certificate';
+    }
+    if (uri.host != '127.0.0.1' && uri.host != 'localhost') {
+      return 'it must point at this machine, 127.0.0.1 or localhost';
+    }
+    if (!uri.hasPort) {
+      return 'it must name a port, for example http://127.0.0.1:43943/callback';
+    }
+    return null;
+  }
 }

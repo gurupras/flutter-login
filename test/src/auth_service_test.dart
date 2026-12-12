@@ -719,9 +719,10 @@ void main() {
             const Duration(hours: 1),
           ); // Elapse time for token refresh timer
 
+          // Restored from the device with no network wait.
           expect(result, isTrue);
           verify(mockSecureStorage.read(key: 'accessToken')).called(1);
-          verify(mockJwtDecoder.isExpired('valid_access_token')).called(1);
+          verifyNever(mockFusionAuthClient.oauthRefreshTokenGrant(any));
           verifyNever(mockFusionAuthClient.refreshTokenGrant(any));
         });
 
@@ -769,8 +770,16 @@ void main() {
               ),
             ).thenAnswer((_) async => {});
 
+            when(
+              mockSecureStorage.delete(key: anyNamed('key')),
+            ).thenAnswer((_) async {});
+
             await authService.init();
             final result = await authService.checkLoginStatus();
+            // checkLoginStatus no longer renews in line (it is
+            // restoreSession); the renewal it schedules runs here.
+            await authService.refreshNow();
+            await pumpEventQueue();
             async.elapse(const Duration(hours: 1));
 
             expect(result, isTrue);
@@ -828,15 +837,22 @@ void main() {
               ),
             ).thenAnswer((_) async => {});
 
+            when(
+              mockSecureStorage.delete(key: anyNamed('key')),
+            ).thenAnswer((_) async {});
+
             await authService.init();
             final result = await authService.checkLoginStatus();
+            // checkLoginStatus no longer renews in line (it is
+            // restoreSession); the renewal it schedules runs here.
+            await authService.refreshNow();
+            await pumpEventQueue();
             async.elapse(
               const Duration(hours: 1),
             ); // Elapse time for token refresh timer
 
             expect(result, isTrue);
             verify(mockSecureStorage.read(key: 'accessToken')).called(1);
-            verify(mockJwtDecoder.isExpired('expired_access_token')).called(1);
             verify(
               mockFusionAuthClient.oauthRefreshTokenGrant(
                 'valid_refresh_token',
@@ -896,8 +912,16 @@ void main() {
               ),
             ).thenAnswer((_) async => {});
 
+            when(
+              mockSecureStorage.delete(key: anyNamed('key')),
+            ).thenAnswer((_) async {});
+
             await authService.init();
             final result = await authService.checkLoginStatus();
+            // checkLoginStatus no longer renews in line (it is
+            // restoreSession); the renewal it schedules runs here.
+            await authService.refreshNow();
+            await pumpEventQueue();
             async.elapse(const Duration(hours: 1));
 
             expect(result, isTrue);
@@ -959,8 +983,16 @@ void main() {
               ),
             ).thenAnswer((_) async => {});
 
+            when(
+              mockSecureStorage.delete(key: anyNamed('key')),
+            ).thenAnswer((_) async {});
+
             await authService.init();
             final result = await authService.checkLoginStatus();
+            // checkLoginStatus no longer renews in line (it is
+            // restoreSession); the renewal it schedules runs here.
+            await authService.refreshNow();
+            await pumpEventQueue();
             async.elapse(const Duration(hours: 1));
 
             expect(result, isTrue);
@@ -980,7 +1012,9 @@ void main() {
           },
         );
 
-        test('returns false if all refresh attempts fail', () async {
+        test('keeps the sign-in when every renewal fails', () async {
+          // 050: a failed renewal at start-up (offline, service down) must not
+          // sign the person out or delete anything.
           when(
             mockSecureStorage.read(key: 'accessToken'),
           ).thenAnswer((_) async => 'expired_access_token');
@@ -997,9 +1031,6 @@ void main() {
             mockSecureStorage.read(key: 'deviceID'),
           ).thenAnswer((_) async => 'device-id');
           when(
-            mockJwtDecoder.isExpired('expired_access_token'),
-          ).thenReturn(true);
-          when(
             mockFusionAuthClient.oauthRefreshTokenGrant(
               'invalid_refresh_token',
             ),
@@ -1015,11 +1046,11 @@ void main() {
 
           await authService.init();
           final result = await authService.checkLoginStatus();
-          async.elapse(Duration.zero);
+          final outcome = await authService.refreshNow();
 
-          expect(result, isFalse);
-          verify(mockSecureStorage.read(key: 'accessToken')).called(1);
-          verify(mockJwtDecoder.isExpired('expired_access_token')).called(1);
+          expect(result, isTrue);
+          expect(outcome, RefreshOutcome.unreachable);
+          expect(authService.currentAccessToken, 'expired_access_token');
           verify(
             mockFusionAuthClient.oauthRefreshTokenGrant(
               'invalid_refresh_token',
@@ -1030,9 +1061,8 @@ void main() {
               'valid_last_login_credentials',
             ),
           ).called(1);
-          verify(mockSecureStorage.delete(key: 'accessToken')).called(1);
-          verify(mockSecureStorage.delete(key: 'refreshToken')).called(1);
-          verify(mockSecureStorage.delete(key: 'userID')).called(1);
+          verifyNever(mockSecureStorage.delete(key: anyNamed('key')));
+          authService.dispose();
         });
 
         test(
@@ -1551,12 +1581,13 @@ void main() {
           async.elapse(Duration.zero); // Add this line
 
           expect(result, isTrue);
-          verify(
+          // 050: the PKCE verifier stays in memory, never in the store.
+          verifyNever(
             mockSecureStorage.write(
               key: 'code_verifier',
               value: anyNamed('value'),
             ),
-          ).called(1);
+          );
           final captured = verify(
             mockLibloginNative.login(
               authUri: captureAnyNamed('authUri'),
@@ -1589,12 +1620,6 @@ void main() {
           async.elapse(Duration.zero); // Add this line
 
           expect(result, isFalse);
-          verify(
-            mockSecureStorage.write(
-              key: 'code_verifier',
-              value: anyNamed('value'),
-            ),
-          ).called(1);
           verify(
             mockLibloginNative.login(
               authUri: anyNamed('authUri'),
@@ -2061,7 +2086,7 @@ void main() {
           when(
             mockFusionAuthClient.exchangeAuthorizationCode(
               'auth_code',
-              'mock_code_verifier',
+              any,
             ),
           ).thenAnswer((_) async => tokenResponse);
           when(
@@ -2093,7 +2118,7 @@ void main() {
           verify(
             mockFusionAuthClient.exchangeAuthorizationCode(
               'auth_code',
-              'mock_code_verifier',
+              any,
             ),
           ).called(1);
           verify(
@@ -2154,7 +2179,7 @@ void main() {
           when(
             mockFusionAuthClient.exchangeAuthorizationCode(
               'auth_code',
-              'mock_code_verifier',
+              any,
             ),
           ).thenThrow(AuthServerException(400, '{"error":"invalid_grant"}'));
 
@@ -2171,7 +2196,7 @@ void main() {
           verify(
             mockFusionAuthClient.exchangeAuthorizationCode(
               'auth_code',
-              'mock_code_verifier',
+              any,
             ),
           ).called(1);
           verifyNever(

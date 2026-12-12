@@ -217,6 +217,15 @@ Stderr: ${result.stderr}''',
         isTrue,
         reason: 'Should have successfully refreshed the token',
       );
+      // 0.23.0: restoring never waits on the server; the missing access
+      // token is renewed in the background.
+      for (
+        var i = 0;
+        i < 100 && newAuthService.currentAccessToken == null;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
       expect(newAuthService.currentAccessToken, isNotNull);
       expect(
         newAuthService.currentAccessToken,

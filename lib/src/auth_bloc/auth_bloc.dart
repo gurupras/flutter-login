@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bloc/bloc.dart';
 import 'package:liblogin/src/auth_service.dart';
 import 'package:liblogin/src/auth_models.dart';
+import 'package:liblogin/src/session_health.dart';
 import 'package:equatable/equatable.dart';
 
 part 'auth_event.dart';
@@ -27,7 +28,7 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     // logout.
     _signInResultSubscription = authService.signInResults.listen((result) {
       if (result is SignInSucceeded) {
-        add(AuthCheckStatus());
+        add(AuthSignedIn());
       }
     });
 
@@ -37,6 +38,22 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     // consumer that cached that token starts getting 401s once it expires.
     _accessTokenSubscription = authService.accessTokenStream.listen((_) {
       add(AuthTokenRefreshed());
+    });
+
+    // A sign-in is already in memory and in use. Reading it back from the
+    // store would lose it whenever the store is broken.
+    on<AuthSignedIn>((event, emit) {
+      final token = authService.currentAccessToken;
+      final decoded = authService.decodedAccessToken;
+      if (token == null || decoded == null) {
+        emit(AuthUnauthenticated());
+        return;
+      }
+      emit(AuthAuthenticated(
+        accessToken: token,
+        idToken: authService.currentIdToken,
+        decodedAccessToken: decoded,
+      ));
     });
 
     on<AuthTokenRefreshed>((event, emit) {
@@ -53,13 +70,16 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
       ));
     });
 
+    // Log out always ends the session here; a delete that failed is on
+    // [AuthService.lastFailure] and the sign-out marker keeps it from coming
+    // back.
     on<AuthLogout>((event, emit) async {
       try {
         await authService.logout();
-        emit(AuthUnauthenticated());
-      } catch (e) {
-        emit(AuthError(message: e.toString()));
+      } catch (_) {
+        // logout() does not throw; a stand-in may.
       }
+      emit(AuthUnauthenticated());
     });
 
     on<AuthCheckStatus>((event, emit) async {
@@ -77,6 +97,11 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
             idToken: authService.currentIdToken,
             decodedAccessToken: authService.decodedAccessToken!,
           ));
+        } else if (authService.lastFailure?.step == SessionStep.startupRead) {
+          // A store that cannot be read is not a sign-out: the session may
+          // still be in it. Showing the sign-in page would invite a second
+          // sign-in that cannot be saved either.
+          emit(AuthError(message: authService.lastFailure!.message));
         } else {
           emit(AuthUnauthenticated());
         }

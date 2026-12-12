@@ -6,6 +6,7 @@ import 'package:mockito/mockito.dart';
 import 'package:liblogin/src/auth_bloc/auth_bloc.dart';
 import 'package:liblogin/src/auth_service.dart';
 import 'package:liblogin/src/auth_models.dart';
+import 'package:liblogin/src/session_health.dart';
 
 import 'auth_bloc_test.mocks.dart';
 
@@ -24,6 +25,7 @@ void main() {
       accessTokenController = StreamController<String>.broadcast();
       when(mockAuthService.accessTokenStream)
           .thenAnswer((_) => accessTokenController.stream);
+      when(mockAuthService.lastFailure).thenReturn(null);
     });
 
     tearDown(() async {
@@ -122,10 +124,8 @@ void main() {
     );
 
     blocTest<AuthBloc, AuthState>(
-      'checks the session when a sign-in succeeds',
+      'publishes the signed-in session from memory, not from the store',
       build: () {
-        when(mockAuthService.checkLoginStatus())
-            .thenAnswer((_) async => true); // Mock for AuthCheckStatus
         when(mockAuthService.currentAccessToken)
             .thenReturn('mock_access_token');
         when(mockAuthService.currentIdToken).thenReturn('mock_id_token');
@@ -134,7 +134,6 @@ void main() {
       },
       act: (_) => signInResultController.add(const SignInSucceeded()),
       expect: () => [
-        AuthLoading(),
         AuthAuthenticated(
           accessToken: 'mock_access_token',
           idToken: 'mock_id_token',
@@ -142,8 +141,39 @@ void main() {
         )
       ],
       verify: (_) {
-        verify(mockAuthService.checkLoginStatus()).called(1);
+        verifyNever(mockAuthService.checkLoginStatus());
+        verifyNever(mockAuthService.restoreSession());
       },
+    );
+
+    blocTest<AuthBloc, AuthState>(
+      'an unreadable store at start-up is an error, not a sign-out',
+      build: () {
+        when(mockAuthService.checkLoginStatus()).thenAnswer((_) async => false);
+        when(mockAuthService.lastFailure).thenReturn(SessionFailure(
+          kind: FailureKind.storage,
+          step: SessionStep.startupRead,
+          errorType: 'PlatformException',
+          message: 'the password store session was lost',
+          time: DateTime(2026),
+        ));
+        return AuthBloc(authService: mockAuthService);
+      },
+      act: (bloc) => bloc.add(AuthCheckStatus()),
+      expect: () => [
+        AuthLoading(),
+        AuthError(message: 'the password store session was lost'),
+      ],
+    );
+
+    blocTest<AuthBloc, AuthState>(
+      'log out always ends the session, even when the service throws',
+      build: () {
+        when(mockAuthService.logout()).thenThrow(StateError('boom'));
+        return AuthBloc(authService: mockAuthService);
+      },
+      act: (bloc) => bloc.add(AuthLogout()),
+      expect: () => [AuthUnauthenticated()],
     );
 
     // A failed attempt is not a change of session. Emitting AuthError here

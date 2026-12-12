@@ -2,6 +2,7 @@ import 'dart:math';
 import 'dart:convert';
 import 'dart:async';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:jwt_decoder/jwt_decoder.dart';
 import 'package:http/http.dart' as http;
@@ -15,6 +16,8 @@ import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 import 'package:liblogin/src/auth_models.dart';
 import 'package:liblogin/src/fusionauth_client.dart';
 import 'package:liblogin/src/login_config.dart';
+import 'package:liblogin/src/session_health.dart';
+import 'package:liblogin/src/sign_in_log.dart';
 
 // Wrapper for JwtDecoder to allow mocking
 class JwtDecoderWrapper {
@@ -97,17 +100,9 @@ class AuthService {
   static const String _emailKey = 'email';
   static const String _lastLoginCredentialsKey = 'lastLoginCredentials';
 
-  final log = Logger(
-    printer: PrefixPrinter(
-      PrettyPrinter(),
-      debug: '[liblogin:AuthService] D/',
-      warning: '[liblogin:AuthService] W/',
-      error: '[liblogin:AuthService] E/',
-      info: '[liblogin:AuthService] I/',
-      fatal: '[liblogin:AuthService] F/',
-      trace: '[liblogin:AuthService] T/',
-    ),
-  );
+  /// Every line starts `[liblogin:AuthService]`. See [SignInLog] for what may
+  /// go in a line and how the app chooses what is kept.
+  final Logger log = SignInLog('AuthService');
 
   String? _currentAccessToken;
   String? _currentIdToken;
@@ -196,7 +191,7 @@ class AuthService {
       try {
         return DecodedAccessToken.fromJson(_jwtDecoder.decode(token));
       } catch (e) {
-        log.w('Stored access token is unreadable: $e');
+        log.w('Stored access token is unreadable: ${e.runtimeType}');
       }
     }
     final userID = _currentUserID;
@@ -286,6 +281,81 @@ class AuthService {
   final AppleSignInWrapper _appleSignIn;
   final GoogleSignInWrapper _googleSignIn;
 
+  // Called after a failed save, before trying once more: lets the app
+  // reconnect to its password store (on Linux, drop libsecret's cached
+  // session).
+  final Future<void> Function()? _repairStorage;
+
+  // Answers whether the password store is really locked, without raising
+  // its unlock prompt: true locked, false open, null unknown. Tells a real
+  // lock from a lost connection, which the Linux plugin reports the same way.
+  final Future<bool?> Function()? _storageLocked;
+
+  // Set when a save failed because the store is locked. Saves then wait for
+  // the person (retrySave) or for the store to open, so renewals never raise
+  // the unlock prompt again.
+  bool _waitingForUnlock = false;
+
+  // Lives outside secure storage: set by log out, cleared only by a complete
+  // save of a newer sign-in. While set, stored tokens are never restored.
+  final SignOutMarker? _signOutMarker;
+
+  final ValueNotifier<SaveState> _saveState = ValueNotifier(
+    const SaveState.saved(),
+  );
+
+  /// Whether the session in memory is also saved on the device. A failed save
+  /// never costs the session: the app keeps working, and it is retried.
+  ValueListenable<SaveState> get saveState => _saveState;
+
+  SessionFailure? _lastFailure;
+
+  /// The newest failure not yet put right by a later success of the same
+  /// step: a renewal, a save, a delete, or reading the store at start-up.
+  /// Its message is a known string, safe to show.
+  SessionFailure? get lastFailure => _lastFailure;
+
+  /// When the next renewal is tried after a failed one, or null when none is
+  /// waiting. For "Trying again in N s".
+  DateTime? get nextRenewalAttempt =>
+      _refreshRetryTimer?.isActive == true ? _nextRenewalAttempt : null;
+  DateTime? _nextRenewalAttempt;
+
+  final SessionEventLog _events = SessionEventLog();
+
+  /// Every renewal, save, delete and failed start-up read, as it happens.
+  Stream<SessionEvent> get events => _events.stream;
+
+  /// The last 20 of [events], oldest first.
+  List<SessionEvent> get recentEvents => _events.recent;
+
+  Timer? _saveRetryTimer;
+  static const Duration _initialSaveRetryDelay = Duration(seconds: 30);
+  static const Duration _maxSaveRetryDelay = Duration(minutes: 5);
+  Duration _nextSaveRetryDelay = _initialSaveRetryDelay;
+  int _saveFailedAttempts = 0;
+  DateTime? _unsavedSince;
+
+  /// How long a sign-in waits for its save before reporting success anyway.
+  /// The session is already in use; only the report waits.
+  static const Duration _signInSaveWait = Duration(seconds: 5);
+
+  void _record(SessionStep step, String result, [SessionFailure? failure]) {
+    final event = SessionEvent(
+      time: DateTime.now(),
+      step: step,
+      result: result,
+      errorType: failure?.errorType,
+      message: failure?.message,
+    );
+    log.i('Session ${event.toString()}');
+    _events.add(event);
+  }
+
+  void _clearFailure(SessionStep step) {
+    if (_lastFailure?.step == step) _lastFailure = null;
+  }
+
   AuthService({
     required LoginConfig config,
     FlutterSecureStorage? secureStorage,
@@ -295,7 +365,13 @@ class AuthService {
     LibloginNative? libloginNative,
     AppleSignInWrapper? appleSignIn,
     GoogleSignInWrapper? googleSignIn,
+    Future<void> Function()? repairStorage,
+    Future<bool?> Function()? storageLocked,
+    SignOutMarker? signOutMarker,
   }) : _config = config,
+       _repairStorage = repairStorage,
+       _storageLocked = storageLocked,
+       _signOutMarker = signOutMarker,
        _secureStorage = secureStorage ?? const FlutterSecureStorage(),
        _httpClient = httpClient ?? http.Client(),
        _jwtDecoder = jwtDecoder ?? JwtDecoderWrapper(),
@@ -313,7 +389,24 @@ class AuthService {
              serverClientId: config.googleServerClientId,
              clientId: config.googleIosClientId,
            ) {
-    log.i('[AuthService] constructor: registering auth redirect handler');
+    // A desktop app gets the browser back on a listener on this machine,
+    // opened on the port and path of the return address. An address it cannot
+    // serve is refused here, not five minutes into a sign-in.
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.linux ||
+            defaultTargetPlatform == TargetPlatform.windows)) {
+      final problem = LoginConfig.desktopRedirectProblem(
+        config.loginRedirectURI,
+      );
+      if (problem != null) {
+        throw ArgumentError.value(
+          config.loginRedirectURI,
+          'LoginConfig.loginRedirectURI',
+          'Not usable as the sign-in return address on desktop: $problem',
+        );
+      }
+    }
+    log.d('Listening for the browser hand-back');
     _libloginNative.setAuthRedirectHandler((url) => _handleAuthRedirect(url));
   }
 
@@ -323,15 +416,48 @@ class AuthService {
     return _processAuthRedirect(Uri.parse(urlString));
   }
 
+  /// Reads what the device keeps between runs. Never throws: a store that
+  /// cannot be read is reported on [lastFailure] (step start-up read).
   Future<void> init() async {
-    _currentDeviceID = await _secureStorage.read(key: _deviceIDKey);
+    try {
+      _currentDeviceID = await _secureStorage.read(key: _deviceIDKey);
+    } catch (e) {
+      _startupReadFailed(e);
+    }
     if (_currentDeviceID == null) {
       _currentDeviceID = nanoid();
-      await _secureStorage.write(key: _deviceIDKey, value: _currentDeviceID);
+      try {
+        await _secureStorage.write(key: _deviceIDKey, value: _currentDeviceID);
+      } catch (e) {
+        // Saved again with the session.
+        log.w('Could not save the device id: ${e.runtimeType}');
+      }
     }
-    _currentIdToken = await _secureStorage.read(key: _idTokenKey);
-    _currentEmail = await _secureStorage.read(key: _emailKey);
-    await _loadLastLoginCredentials();
+    if (await _signedOutBefore()) return;
+    try {
+      _currentIdToken = await _secureStorage.read(key: _idTokenKey);
+      _currentEmail = await _secureStorage.read(key: _emailKey);
+      await _loadLastLoginCredentials();
+    } catch (e) {
+      _startupReadFailed(e);
+    }
+  }
+
+  void _startupReadFailed(Object error) {
+    final failure = FailureClassifier.storage(error, SessionStep.startupRead);
+    _lastFailure = failure;
+    _record(SessionStep.startupRead, 'failed', failure);
+  }
+
+  Future<bool> _signedOutBefore() async {
+    final marker = _signOutMarker;
+    if (marker == null) return false;
+    try {
+      return await marker.isSet();
+    } catch (e) {
+      log.w('Could not read the sign-out marker: ${e.runtimeType}');
+      return false;
+    }
   }
 
   Future<void> _loadLastLoginCredentials() async {
@@ -355,6 +481,8 @@ class AuthService {
     _refreshOutcomeController.close();
     _refreshTokenTimer?.cancel();
     _refreshRetryTimer?.cancel();
+    _saveRetryTimer?.cancel();
+    _events.close();
   }
 
   /// Publish a newly-obtained access token to [accessTokenStream].
@@ -407,14 +535,18 @@ class AuthService {
     _browserAttemptPending = false;
     final expectedState = _pendingState;
     _pendingState = null;
+    log.d('Hand-back received at ${SignInLog.addressOnly(uri)}');
     if (_dropNextRedirect) {
       _dropNextRedirect = false;
       log.i('Dropping a browser sign-in the user already backed out of');
       return false;
     }
-    if (expectedState == null ||
-        uri.queryParameters['state'] != expectedState) {
-      log.w('Ignoring a sign-in redirect that does not match the attempt');
+    if (expectedState == null) {
+      log.w('Hand-back refused: no browser sign-in is waiting');
+      return false;
+    }
+    if (uri.queryParameters['state'] != expectedState) {
+      log.w('Hand-back refused: its state is not this attempt');
       return false;
     }
     try {
@@ -427,25 +559,40 @@ class AuthService {
             log.i('Sign-in redirect reports the user cancelled');
             _publishSignInResult(const SignInCancelled());
           case 'timeout':
+            log.w('Browser sign-in timed out: nothing came back');
             _publishSignInResult(const SignInFailed(_timedOutFailure));
           default:
-            log.w('Sign-in redirect carried an error ($error)');
+            // The error is a short code from the sign-in server; cut it in
+            // case it is not.
+            final code = '$error';
+            log.w(
+              'Hand-back carried an error '
+              '(${code.length > 40 ? code.substring(0, 40) : code})',
+            );
             _publishSignInResult(const SignInFailed(_genericSignInFailure));
         }
         return false;
       }
 
-      final codeVerifier = await _secureStorage.read(key: 'code_verifier');
+      // Kept in memory only, so a broken store cannot stop a sign-in.
+      final verifier = codeVerifier;
+      if (verifier == null) {
+        log.w('Sign-in redirect arrived with no attempt in progress');
+        _publishSignInResult(const SignInFailed(_genericSignInFailure));
+        return false;
+      }
+      log.d('Hand-back accepted, asking the sign-in server for the session');
       final tokens = await _fusionAuthClient.exchangeAuthorizationCode(
         code,
-        codeVerifier!,
+        verifier,
       );
+      codeVerifier = null;
       if (attempt != _signInAttempt) {
         log.i('Dropping a browser sign-in the user already backed out of');
         return false;
       }
       await _replaceSessionWithTokens(tokens);
-      log.i('Exchanged code for tokens and stored them successfully');
+      log.i('Browser sign-in finished, session stored');
       _publishSignInResult(const SignInSucceeded());
       return true;
     } catch (e) {
@@ -466,7 +613,7 @@ class AuthService {
     try {
       return (await describe())?.toJson();
     } catch (e) {
-      log.w('Could not describe this device for sign-in: $e');
+      log.w('Could not describe this device for sign-in: ${e.runtimeType}');
       return null;
     }
   }
@@ -475,6 +622,7 @@ class AuthService {
   /// [SignInFailed] carrying a message safe to show.
   Future<SignInResult> login(String username, String password) async {
     final attempt = _signInAttempt;
+    log.d('Password sign-in started for ${SignInLog.shortEmail(username)}');
     try {
       final device = await _describeDevice();
       final response = await _fusionAuthClient
@@ -490,6 +638,7 @@ class AuthService {
           .timeout(_signInTimeLimit);
       if (attempt != _signInAttempt) return const SignInCancelled();
       await _storeLoginResponse(response);
+      log.d('Password sign-in finished, session stored');
       _publishSignInResult(const SignInSucceeded());
       return const SignInSucceeded();
     } catch (e, stackTrace) {
@@ -568,16 +717,16 @@ class AuthService {
       }
       try {
         final claims = _jwtDecoder.decode(identityToken);
-        log.i(
-          'Apple id_token claims: aud=${claims['aud']} iss=${claims['iss']} '
-          'sub=${claims['sub']} email=${claims['email']} '
+        log.d(
+          'Apple answered: aud=${claims['aud']} iss=${claims['iss']} '
+          'email=${SignInLog.shortEmail(claims['email'])} '
           'iat=${claims['iat']} exp=${claims['exp']}',
         );
       } catch (e) {
-        log.w('Could not decode Apple id_token for diagnostics: $e');
+        log.w('Could not read what Apple answered: ${e.runtimeType}');
       }
-      log.i(
-        'Sending to FusionAuth appleIdpLogin: '
+      log.d(
+        'Asking the sign-in server to accept the Apple sign-in: '
         'identityProviderId=$appleIdpID redirectUri=$appleBundleID',
       );
       final tokens = await _fusionAuthClient.appleIdpLogin(
@@ -630,16 +779,16 @@ class AuthService {
       }
       try {
         final claims = _jwtDecoder.decode(idToken);
-        log.i(
-          'Google id_token claims: aud=${claims['aud']} iss=${claims['iss']} '
-          'sub=${claims['sub']} email=${claims['email']} '
+        log.d(
+          'Google answered: aud=${claims['aud']} iss=${claims['iss']} '
+          'email=${SignInLog.shortEmail(claims['email'])} '
           'iat=${claims['iat']} exp=${claims['exp']}',
         );
       } catch (e) {
-        log.w('Could not decode Google id_token for diagnostics: $e');
+        log.w('Could not read what Google answered: ${e.runtimeType}');
       }
-      log.i(
-        'Sending to FusionAuth googleIdpLogin: '
+      log.d(
+        'Asking the sign-in server to accept the Google sign-in: '
         'identityProviderId=$googleIdpID',
       );
       final tokens = await _fusionAuthClient.googleIdpLogin(
@@ -673,7 +822,6 @@ class AuthService {
     try {
       codeVerifier = AuthService.generateCodeVerifier();
       final codeChallenge = AuthService.generateCodeChallenge(codeVerifier!);
-      await _secureStorage.write(key: 'code_verifier', value: codeVerifier);
 
       final state = AuthService.generateCodeVerifier();
       _pendingState = state;
@@ -682,6 +830,10 @@ class AuthService {
           ? _config.loginDomain
           : 'https://${_config.loginDomain}';
       final device = await _describeDevice();
+      log.d(
+        '$providerLabel browser sign-in started, to come back at '
+        '${SignInLog.addressOnly(Uri.parse(_config.loginRedirectURI))}',
+      );
 
       final Uri authUri = Uri.parse('$origin/oauth2/authorize').replace(
         queryParameters: {
@@ -708,8 +860,11 @@ class AuthService {
         redirectUri: _config.loginRedirectURI,
       );
 
-      if (!launched) {
-        log.w('Could not launch $authUri');
+      // Never the whole address: its query carries the state and challenge.
+      if (launched) {
+        log.d('Browser opened at ${SignInLog.addressOnly(authUri)}');
+      } else {
+        log.w('Could not open ${SignInLog.addressOnly(authUri)}');
       }
       return launched;
     } on PortInUse {
@@ -750,7 +905,7 @@ class AuthService {
       if (response.statusCode != 200) {
         throw AuthServerException(response.statusCode, response.body);
       }
-      log.i('Password recovery initiated for: $email');
+      log.i('Password reset asked for ${SignInLog.shortEmail(email)}');
       return null;
     } catch (e, stackTrace) {
       log.e('Password recovery failed', error: e, stackTrace: stackTrace);
@@ -765,6 +920,10 @@ class AuthService {
   /// The person backed out of signing in. Whatever is still running stores
   /// nothing, and a browser redirect that arrives later is dropped.
   void cancelPendingSignIn() {
+    log.d(
+      'Sign-in cancelled by the app'
+      '${_browserAttemptPending ? ', a late browser hand-back is dropped' : ''}',
+    );
     _signInAttempt++;
     if (_browserAttemptPending) _dropNextRedirect = true;
     // Dropping the state closes the door on a redirect that comes later.
@@ -776,6 +935,7 @@ class AuthService {
   /// the browser's FusionAuth session is ended so the next Google sign-in
   /// shows the account chooser instead of reusing this account.
   Future<void> signOut() async {
+    log.d('Signing out');
     final refreshToken = _currentRefreshToken;
     if (refreshToken != null) {
       try {
@@ -802,25 +962,72 @@ class AuthService {
     }
   }
 
+  /// Forgets the session in this process at once, then marks the device as
+  /// signed out and deletes the stored session as well as it can. Never
+  /// throws: a failed delete is reported on [lastFailure], and the marker keeps
+  /// the left-over tokens from being restored.
   Future<void> logout() async {
     _bumpAuthGeneration();
     _refreshTokenTimer?.cancel();
     _refreshRetryTimer?.cancel();
     _nextRefreshRetryDelay = _initialRefreshRetryDelay;
-    await _serialised(() async {
-      await _secureStorage.delete(key: _accessTokenKey);
-      await _secureStorage.delete(key: _idTokenKey);
-      await _secureStorage.delete(key: _refreshTokenKey);
-      await _secureStorage.delete(key: _userIDKey);
-      await _secureStorage.delete(key: _emailKey);
-      await _secureStorage.delete(key: _lastLoginCredentialsKey);
-      _currentAccessToken = null;
-      _currentEmail = null;
-      _currentIdToken = null;
-      _currentRefreshToken = null;
-      _currentLastLoginCredentials = null;
-      _currentUserID = null;
-    });
+    _forgetInMemory();
+    _lastFailure = null;
+    try {
+      await _signOutMarker?.set();
+    } catch (e) {
+      log.w('Could not set the sign-out marker: ${e.runtimeType}');
+    }
+    await _serialised(_eraseStored);
+  }
+
+  void _forgetInMemory() {
+    _currentAccessToken = null;
+    _currentEmail = null;
+    _currentIdToken = null;
+    _currentRefreshToken = null;
+    _currentLastLoginCredentials = null;
+    _currentUserID = null;
+    _resetSaveState();
+  }
+
+  void _resetSaveState() {
+    _saveRetryTimer?.cancel();
+    _saveRetryTimer = null;
+    _nextSaveRetryDelay = _initialSaveRetryDelay;
+    _saveFailedAttempts = 0;
+    _unsavedSince = null;
+    _waitingForUnlock = false;
+    _saveState.value = const SaveState.saved();
+  }
+
+  static const List<String> _sessionKeys = [
+    _accessTokenKey,
+    _idTokenKey,
+    _refreshTokenKey,
+    _userIDKey,
+    _emailKey,
+    _lastLoginCredentialsKey,
+  ];
+
+  /// Deletes every session key it can. Answers whether all went.
+  Future<bool> _eraseStored() async {
+    SessionFailure? failure;
+    for (final key in _sessionKeys) {
+      try {
+        await _secureStorage.delete(key: key);
+      } catch (e) {
+        failure ??= FailureClassifier.storage(e, SessionStep.delete);
+      }
+    }
+    if (failure != null) {
+      _lastFailure = failure;
+      _record(SessionStep.delete, 'failed', failure);
+      return false;
+    }
+    _clearFailure(SessionStep.delete);
+    _record(SessionStep.delete, 'ok');
+    return true;
   }
 
   Future<void> _storeLoginResponse(LoginResponse response) async {
@@ -852,6 +1059,9 @@ class AuthService {
 
   /// A sign-in replaces the whole token slot: a key the new session lacks is
   /// deleted, so the old account's credentials cannot renew under the new one.
+  ///
+  /// The new session is in use before anything is saved, and a failed save
+  /// never undoes it (see [saveState]).
   Future<void> _replaceSession({
     required String accessToken,
     required String? idToken,
@@ -859,40 +1069,26 @@ class AuthService {
     required dynamic lastLoginCredentials,
     required String? userID,
     required String? email,
-  }) {
+  }) async {
     _bumpAuthGeneration();
-    return _serialised(() async {
-      _currentAccessToken = accessToken;
-      _currentIdToken = idToken;
-      _currentRefreshToken = refreshToken;
-      _currentLastLoginCredentials = lastLoginCredentials;
-      _currentUserID = userID;
-      final cleanEmail = email?.trim();
-      _currentEmail = cleanEmail == null || cleanEmail.isEmpty
-          ? null
-          : cleanEmail;
+    _resetSaveState();
+    _lastFailure = null;
+    _currentAccessToken = accessToken;
+    _currentIdToken = idToken;
+    _currentRefreshToken = refreshToken;
+    _currentLastLoginCredentials = lastLoginCredentials;
+    _currentUserID = userID;
+    final cleanEmail = email?.trim();
+    _currentEmail = cleanEmail == null || cleanEmail.isEmpty
+        ? null
+        : cleanEmail;
 
-      await _secureStorage.write(key: _accessTokenKey, value: accessToken);
-      await _writeOrDelete(_idTokenKey, idToken);
-      await _writeOrDelete(_refreshTokenKey, refreshToken);
-      await _writeOrDelete(
-        _lastLoginCredentialsKey,
-        lastLoginCredentials == null || lastLoginCredentials is String
-            ? lastLoginCredentials as String?
-            : json.encode(lastLoginCredentials),
-      );
-      await _writeOrDelete(_userIDKey, userID);
-      await _writeOrDelete(_emailKey, _currentEmail);
+    _scheduleTokenRefresh();
+    _publishAccessToken(accessToken);
 
-      _scheduleTokenRefresh();
-      _publishAccessToken(accessToken);
-    });
-  }
-
-  Future<void> _writeOrDelete(String key, String? value) {
-    return value == null
-        ? _secureStorage.delete(key: key)
-        : _secureStorage.write(key: key, value: value);
+    await _queueSave(
+      _authGeneration,
+    ).timeout(_signInSaveWait, onTimeout: () => false);
   }
 
   /// The `email` claim of [idToken], or null.
@@ -906,67 +1102,226 @@ class AuthService {
     }
   }
 
-  /// Keeps [email] as [currentEmail] when it says one; null leaves it as is.
-  Future<void> _storeEmail(String? email) async {
-    if (email == null || email.trim().isEmpty) return;
-    _currentEmail = email.trim();
-    await _secureStorage.write(key: _emailKey, value: _currentEmail);
-  }
-
-  Future<void> _storeTokens(TokenResponse tokens) async {
+  /// Takes a renewal's tokens into memory, schedules the next renewal and
+  /// publishes. Saving is queued separately and cannot undo this.
+  void _adoptTokens(TokenResponse tokens) {
     _currentAccessToken = tokens.accessToken;
-    _currentIdToken = tokens.idToken;
+    // A renewal usually has no id token; the one from the sign-in stays.
+    if (tokens.idToken != null) _currentIdToken = tokens.idToken;
     // Only adopt a refresh token when the response actually carries one. A
     // refresh response may omit it, and nulling a good in-memory refresh token
     // would strand the next refresh on the wrong route.
     if (tokens.refreshToken != null) {
       _currentRefreshToken = tokens.refreshToken;
     }
-
-    await _secureStorage.write(key: _accessTokenKey, value: tokens.accessToken);
-    if (tokens.idToken != null) {
-      await _secureStorage.write(key: _idTokenKey, value: tokens.idToken);
-    }
-    if (tokens.refreshToken != null) {
-      await _secureStorage.write(
-        key: _refreshTokenKey,
-        value: tokens.refreshToken,
-      );
-    }
     // Keep whatever lastLoginCredentials the server sends back. The backend
     // reissues the blob but nothing in it rotates, so an older copy still works.
     if (tokens.lastLoginCredentials != null) {
       _currentLastLoginCredentials = tokens.lastLoginCredentials;
-      final value = tokens.lastLoginCredentials is String
-          ? tokens.lastLoginCredentials as String
-          : json.encode(tokens.lastLoginCredentials);
-      await _secureStorage.write(key: _lastLoginCredentialsKey, value: value);
     }
-
     String? userID = tokens.userID;
     if (userID == null) {
-      final decoded = _jwtDecoder.decode(tokens.accessToken);
-      userID = decoded['sub'] as String?;
+      try {
+        userID = _jwtDecoder.decode(tokens.accessToken)['sub'] as String?;
+      } catch (_) {
+        // The stored id stays.
+      }
     }
-
-    if (userID != null) {
-      _currentUserID = userID;
-      await _secureStorage.write(key: _userIDKey, value: userID);
-    }
-    // A refresh usually has no id token; the email from the sign-in stays.
-    await _storeEmail(tokens.email ?? _emailOf(tokens.idToken));
+    if (userID != null) _currentUserID = userID;
+    final email = tokens.email ?? _emailOf(tokens.idToken);
+    if (email != null && email.trim().isNotEmpty) _currentEmail = email.trim();
 
     _scheduleTokenRefresh();
     _publishAccessToken(tokens.accessToken);
   }
 
+  /// Saves the session held in memory, after any save already running.
+  Future<bool> _queueSave(
+    int generation, {
+    bool repairFirst = false,
+    bool byPerson = false,
+  }) => _serialised(
+    () => _saveNow(generation, repairFirst: repairFirst, byPerson: byPerson),
+  );
+
+  /// Tries to save the current session again now, for a person pressing "Try
+  /// again". Answers whether it is saved. This is the only retry a locked
+  /// store gets, since it may raise the unlock prompt.
+  Future<bool> retrySave() async {
+    if (_saveState.value.saved) return true;
+    _saveRetryTimer?.cancel();
+    _saveRetryTimer = null;
+    return _queueSave(_authGeneration, byPerson: true);
+  }
+
+  bool get _hasSession => _currentAccessToken != null || _currentUserID != null;
+
+  Future<bool> _saveNow(
+    int generation, {
+    bool repairFirst = false,
+    bool byPerson = false,
+  }) async {
+    if (generation != _authGeneration) return false;
+    if (!_hasSession) return true;
+    // A locked store is written again only when the person asks or once it
+    // is open: each write would raise its unlock prompt.
+    if (_waitingForUnlock && !byPerson) {
+      if (await _isLocked() != false) return false;
+      if (generation != _authGeneration) return false;
+    }
+    if (repairFirst) await _repair();
+    SessionFailure failure;
+    try {
+      await _writeSession(generation);
+      return _saved(generation);
+    } on _Superseded {
+      return false;
+    } catch (e) {
+      failure = FailureClassifier.storage(e, SessionStep.save);
+    }
+    _saveFailedAttempts++;
+    _record(SessionStep.save, _resultOf(failure), failure);
+
+    // Repair once even when the store looks locked: the Linux plugin reports
+    // "Failed to unlock the keyring" for any failure, including a connection
+    // left over from a password store that restarted unlocked. A store that
+    // says it really is locked is not written again: that would raise a
+    // second unlock prompt for the same save.
+    if (_repairStorage != null) {
+      await _repair();
+    }
+    final reallyLocked =
+        _repairStorage != null &&
+        failure.kind == FailureKind.storageLocked &&
+        await _isLocked() == true;
+    if (_repairStorage != null && !reallyLocked) {
+      try {
+        await _writeSession(generation);
+        return _saved(generation);
+      } on _Superseded {
+        return false;
+      } catch (e) {
+        failure = FailureClassifier.storage(e, SessionStep.save);
+      }
+      _saveFailedAttempts++;
+      _record(SessionStep.save, _resultOf(failure), failure);
+    }
+    if (generation != _authGeneration) return false;
+
+    // A locked store waits for the person: retrying on our own would raise
+    // its unlock prompt again and again.
+    _waitingForUnlock = failure.kind == FailureKind.storageLocked;
+    DateTime? nextRetry;
+    _saveRetryTimer?.cancel();
+    _saveRetryTimer = null;
+    if (failure.kind != FailureKind.storageLocked) {
+      final delay = _nextSaveRetryDelay;
+      nextRetry = DateTime.now().add(delay);
+      _saveRetryTimer = Timer(delay, () {
+        _saveRetryTimer = null;
+        if (generation == _authGeneration) {
+          unawaited(_queueSave(generation, repairFirst: true));
+        }
+      });
+      final nextMs = delay.inMilliseconds * 2;
+      _nextSaveRetryDelay = nextMs >= _maxSaveRetryDelay.inMilliseconds
+          ? _maxSaveRetryDelay
+          : Duration(milliseconds: nextMs);
+    }
+    _lastFailure = failure;
+    _saveState.value = SaveState.unsaved(
+      since: _unsavedSince ??= failure.time,
+      failure: failure,
+      failedAttempts: _saveFailedAttempts,
+      nextRetry: nextRetry,
+    );
+    log.w(
+      'The session is in use but not saved (${failure.message}); '
+      '${nextRetry == null ? 'waiting for the user' : 'retrying'}',
+    );
+    return false;
+  }
+
+  Future<void> _repair() async {
+    final repair = _repairStorage;
+    if (repair == null) return;
+    try {
+      await repair();
+      _record(SessionStep.save, 'repaired');
+    } catch (e) {
+      log.w('Repairing the password store failed: ${e.runtimeType}');
+    }
+  }
+
+  /// Whether the store is really locked, or null when that cannot be told.
+  Future<bool?> _isLocked() async {
+    final probe = _storageLocked;
+    if (probe == null) return null;
+    try {
+      return await probe();
+    } catch (e) {
+      log.w('Checking the password store lock failed: ${e.runtimeType}');
+      return null;
+    }
+  }
+
+  static String _resultOf(SessionFailure failure) =>
+      failure.kind == FailureKind.storageLocked ? 'locked' : 'failed';
+
+  bool _saved(int generation) {
+    if (generation != _authGeneration) return false;
+    final wasUnsaved = !_saveState.value.saved;
+    _resetSaveState();
+    _clearFailure(SessionStep.save);
+    _record(SessionStep.save, 'ok');
+    if (wasUnsaved) log.i('The session is saved again');
+    final marker = _signOutMarker;
+    if (marker != null) {
+      unawaited(
+        marker.clear().catchError((Object e) {
+          log.w('Could not clear the sign-out marker: ${e.runtimeType}');
+        }),
+      );
+    }
+    return true;
+  }
+
+  /// Writes the whole session held in memory, checking before each key that
+  /// no sign-in or log out has replaced it.
+  Future<void> _writeSession(int generation) async {
+    final credentials = _currentLastLoginCredentials;
+    final entries = <(String, String?)>[
+      (_accessTokenKey, _currentAccessToken),
+      (_idTokenKey, _currentIdToken),
+      (_refreshTokenKey, _currentRefreshToken),
+      (
+        _lastLoginCredentialsKey,
+        credentials == null || credentials is String
+            ? credentials as String?
+            : json.encode(credentials),
+      ),
+      (_userIDKey, _currentUserID),
+      (_emailKey, _currentEmail),
+    ];
+    for (final (key, value) in entries) {
+      if (generation != _authGeneration) throw const _Superseded();
+      await _writeOrDelete(key, value);
+    }
+    final deviceID = _currentDeviceID;
+    if (deviceID != null && generation == _authGeneration) {
+      await _secureStorage.write(key: _deviceIDKey, value: deviceID);
+    }
+  }
+
+  Future<void> _writeOrDelete(String key, String? value) {
+    return value == null
+        ? _secureStorage.delete(key: key)
+        : _secureStorage.write(key: key, value: value);
+  }
+
   void _scheduleTokenRefresh() {
     _refreshTokenTimer?.cancel();
-    // A (re)schedule means we hold a fresh, valid token again: tear down any
-    // pending failure-retry and reset the backoff so a future outage starts
-    // from the short delay.
     _refreshRetryTimer?.cancel();
-    _nextRefreshRetryDelay = _initialRefreshRetryDelay;
 
     if (_currentAccessToken == null) {
       return;
@@ -986,11 +1341,21 @@ class AuthService {
       final durationUntilRefresh = refreshTime.difference(now);
 
       if (durationUntilRefresh.isNegative) {
-        log.i(
-          'Access token already expired or close to expiration. Attempting immediate refresh.',
-        );
-        _attemptTokenRefresh();
+        if (_refreshInFlight != null) {
+          // A token that looks due as it arrives (a short-lived token, or a
+          // clock that is ahead) cannot be renewed by the run delivering it,
+          // which would skip the attempt and leave nothing armed. Retry later.
+          log.w('A new access token already looks due; retrying later.');
+          _scheduleRefreshRetry();
+        } else {
+          log.i(
+            'Access token already expired or close to expiration. Attempting immediate refresh.',
+          );
+          _attemptTokenRefresh();
+        }
       } else {
+        // A fresh, valid token: a future outage starts from the short delay.
+        _nextRefreshRetryDelay = _initialRefreshRetryDelay;
         log.i(
           'Scheduling token refresh in ${durationUntilRefresh.inMinutes} minutes.',
         );
@@ -1000,7 +1365,7 @@ class AuthService {
         });
       }
     } catch (e) {
-      log.e('Error scheduling token refresh: $e');
+      log.e('Error scheduling token refresh: ${e.runtimeType}');
     }
   }
 
@@ -1027,9 +1392,22 @@ class AuthService {
     } catch (e) {
       log.w('Token refresh got no usable answer: ${e.runtimeType}');
       outcome = RefreshOutcome.unreachable;
+      if (generation == _authGeneration) {
+        _lastFailure = FailureClassifier.renewal(e);
+      }
     }
     log.i('Token refresh finished: ${outcome.name}');
-    if (outcome != RefreshOutcome.superseded) _lastRefreshOutcome = outcome;
+    if (outcome != RefreshOutcome.superseded) {
+      _lastRefreshOutcome = outcome;
+      if (outcome == RefreshOutcome.renewed) {
+        _record(SessionStep.renew, 'ok');
+      } else {
+        final failure = _lastFailure?.step == SessionStep.renew
+            ? _lastFailure
+            : null;
+        _record(SessionStep.renew, outcome.name, failure);
+      }
+    }
     if (!_refreshOutcomeController.isClosed) {
       _refreshOutcomeController.add(outcome);
     }
@@ -1055,18 +1433,29 @@ class AuthService {
 
     TokenResponse? tokens;
     var failure = RefreshOutcome.noPath;
+    SessionFailure? why;
     if (refreshToken != null) {
       try {
         tokens = await _fusionAuthClient.oauthRefreshTokenGrant(refreshToken);
       } on AuthServerException catch (e) {
         if (_isRefusal(e)) {
-          return stale() ? RefreshOutcome.superseded : RefreshOutcome.refused;
+          if (stale()) return RefreshOutcome.superseded;
+          _lastFailure = SessionFailure(
+            kind: FailureKind.server,
+            step: SessionStep.renew,
+            errorType: 'invalid_grant',
+            message: 'the sign-in server ended this sign-in',
+            time: DateTime.now(),
+          );
+          return RefreshOutcome.refused;
         }
         log.w('OAuth refresh failed with HTTP ${e.statusCode}');
         failure = RefreshOutcome.unreachable;
+        why = FailureClassifier.renewal(e);
       } catch (e) {
         log.w('OAuth refresh failed: ${e.runtimeType}');
         failure = RefreshOutcome.unreachable;
+        why = FailureClassifier.renewal(e);
       }
     }
     // The server-side route renews logins with no refresh token, and still
@@ -1079,33 +1468,57 @@ class AuthService {
         log.w('Server-side refresh failed with HTTP ${e.statusCode}');
         // 400 is what this route says for a dead login and an outage alike.
         if (e.statusCode != 400) failure = RefreshOutcome.unreachable;
+        why = FailureClassifier.renewal(e);
       } catch (e) {
         log.w('Server-side refresh failed: ${e.runtimeType}');
         failure = RefreshOutcome.unreachable;
+        why = FailureClassifier.renewal(e);
       }
     }
     if (stale()) return RefreshOutcome.superseded;
     final received = tokens;
-    if (received == null) return failure;
+    if (received == null) {
+      _lastFailure =
+          why ??
+          SessionFailure(
+            kind: FailureKind.internal,
+            step: SessionStep.renew,
+            errorType: 'none',
+            message: 'nothing on this device can renew the sign-in',
+            time: DateTime.now(),
+          );
+      return failure;
+    }
 
-    return _serialised(() async {
-      if (stale()) return RefreshOutcome.superseded;
-      final subject =
+    String? subject;
+    try {
+      subject =
           received.userID ??
           _jwtDecoder.decode(received.accessToken)['sub'] as String?;
-      if (subject != null &&
-          expectedSubject != null &&
-          subject != expectedSubject) {
-        log.e('[INTEGRITY] Discarded a refresh for a different account');
-        return RefreshOutcome.unreachable;
-      }
-      // _storeTokens publishes to accessTokenStream, which is what propagates
-      // the new token. Deliberately NOT signalling signInResults: a silent
-      // refresh is not a completed sign-in, and publishing SignInSucceeded for
-      // it makes AuthBloc bounce every listener through AuthLoading.
-      await _storeTokens(received);
-      return RefreshOutcome.renewed;
-    });
+    } catch (_) {
+      subject = null;
+    }
+    if (subject != null &&
+        expectedSubject != null &&
+        subject != expectedSubject) {
+      log.e('[INTEGRITY] Discarded a refresh for a different account');
+      _lastFailure = SessionFailure(
+        kind: FailureKind.internal,
+        step: SessionStep.renew,
+        errorType: 'wrong account',
+        message: 'the renewal was for another account',
+        time: DateTime.now(),
+      );
+      return RefreshOutcome.unreachable;
+    }
+    // Used at once, saved after: a failed save never costs the new token.
+    // Deliberately NOT signalling signInResults: a silent refresh is not a
+    // completed sign-in, and publishing SignInSucceeded for it makes AuthBloc
+    // bounce every listener through AuthLoading.
+    _clearFailure(SessionStep.renew);
+    _adoptTokens(received);
+    unawaited(_queueSave(generation));
+    return RefreshOutcome.renewed;
   }
 
   Future<void> _attemptTokenRefresh() async {
@@ -1119,7 +1532,7 @@ class AuthService {
     final outcome = await refreshNow();
     switch (outcome) {
       case RefreshOutcome.renewed || RefreshOutcome.superseded:
-        // _storeTokens rescheduled, or the new session armed its own timer.
+        // _adoptTokens rescheduled, or the new session armed its own timer.
         break;
       case RefreshOutcome.refused:
         log.w('The login was refused. Proactive refresh stops here.');
@@ -1127,7 +1540,7 @@ class AuthService {
         log.w('No refresh credentials available for proactive refresh.');
       case RefreshOutcome.unreachable || RefreshOutcome.noPath:
         // Do NOT give up: a single missed refresh would strand the token stale
-        // for the rest of the process. On success, _storeTokens ->
+        // for the rest of the process. On success, _adoptTokens ->
         // _scheduleTokenRefresh resets this state.
         _scheduleRefreshRetry();
     }
@@ -1143,7 +1556,9 @@ class AuthService {
     log.w(
       'Scheduling proactive token refresh retry in ${delay.inSeconds} seconds.',
     );
+    _nextRenewalAttempt = DateTime.now().add(delay);
     _refreshRetryTimer = Timer(delay, () {
+      _nextRenewalAttempt = null;
       log.i('Retrying proactive token refresh.');
       _attemptTokenRefresh();
     });
@@ -1160,16 +1575,37 @@ class AuthService {
   /// token is still a session, and so is a missing or unreadable one with a
   /// stored user id. Renewal runs behind this and reports on [refreshOutcomes].
   ///
-  /// Unlike [checkLoginStatus], this never deletes anything and never waits on
-  /// the server.
+  /// Never deletes a session, never waits on the server and never throws. A
+  /// device marked signed out restores nothing and erases what it can. A store
+  /// that cannot be read answers false with [lastFailure] at the start-up read
+  /// step, which is not the same as signed out.
+  ///
+  /// A session in use but not yet saved is kept, not swapped for the older
+  /// stored one: saving it is retried instead.
   Future<bool> restoreSession() async {
+    if (!_saveState.value.saved && _hasSession) {
+      unawaited(retrySave());
+      return true;
+    }
     await beginSessionChange();
-    _currentAccessToken = await _secureStorage.read(key: _accessTokenKey);
-    _currentIdToken = await _secureStorage.read(key: _idTokenKey);
-    _currentRefreshToken = await _secureStorage.read(key: _refreshTokenKey);
-    _currentUserID = await _secureStorage.read(key: _userIDKey);
-    _currentEmail = await _secureStorage.read(key: _emailKey);
-    await _loadLastLoginCredentials();
+    _forgetInMemory();
+    _lastFailure = null;
+    if (await _signedOutBefore()) {
+      await _serialised(_eraseStored);
+      return false;
+    }
+    try {
+      _currentAccessToken = await _secureStorage.read(key: _accessTokenKey);
+      _currentIdToken = await _secureStorage.read(key: _idTokenKey);
+      _currentRefreshToken = await _secureStorage.read(key: _refreshTokenKey);
+      _currentUserID = await _secureStorage.read(key: _userIDKey);
+      _currentEmail = await _secureStorage.read(key: _emailKey);
+      await _loadLastLoginCredentials();
+    } catch (e) {
+      _forgetInMemory();
+      _startupReadFailed(e);
+      return false;
+    }
 
     if (_currentSubject == null) return false;
 
@@ -1193,57 +1629,28 @@ class AuthService {
   /// Picks up tokens another tab or process stored, with no network. Answers
   /// whether the stored session differed from the one held here.
   Future<bool> adoptStoredSessionIfChanged() async {
-    final access = await _secureStorage.read(key: _accessTokenKey);
-    final refresh = await _secureStorage.read(key: _refreshTokenKey);
+    final String? access;
+    final String? refresh;
+    try {
+      access = await _secureStorage.read(key: _accessTokenKey);
+      refresh = await _secureStorage.read(key: _refreshTokenKey);
+    } catch (e) {
+      log.w('Could not read the stored session: ${e.runtimeType}');
+      return false;
+    }
     if (access == _currentAccessToken && refresh == _currentRefreshToken) {
       return false;
     }
+    if (!_saveState.value.saved) return false;
     await restoreSession();
     return true;
   }
 
-  Future<bool> checkLoginStatus() async {
-    _currentAccessToken = await _secureStorage.read(key: _accessTokenKey);
-    _currentIdToken = await _secureStorage.read(key: _idTokenKey);
-    _currentRefreshToken = await _secureStorage.read(key: _refreshTokenKey);
-    await _secureStorage.read(key: _userIDKey);
+  /// The same as [restoreSession]: never deletes, never waits on the server.
+  /// An expired sign-in stays and renews when it can.
+  Future<bool> checkLoginStatus() => restoreSession();
+}
 
-    if (_currentAccessToken != null &&
-        !_jwtDecoder.isExpired(_currentAccessToken!)) {
-      // Token is valid and not expired
-      _scheduleTokenRefresh();
-      return true;
-    }
-
-    // Token expired or absent — try OAuth refresh token first (covers all auth
-    // methods including Google OAuth, which never sets lastLoginCredentials)
-    if (_currentRefreshToken != null) {
-      try {
-        final newTokens = await _fusionAuthClient.oauthRefreshTokenGrant(
-          _currentRefreshToken!,
-        );
-        await _storeTokens(newTokens);
-        return true;
-      } catch (e) {
-        log.e('Failed to refresh with OAuth refresh token: $e');
-        // Fall through to lastLoginCredentials
-      }
-    }
-
-    if (_currentLastLoginCredentials != null) {
-      try {
-        final newTokens = await _fusionAuthClient.refreshTokenGrant(
-          _currentLastLoginCredentials!,
-        );
-        await _storeTokens(newTokens);
-        return true;
-      } catch (e) {
-        log.e('Failed to refresh token: $e');
-        await logout();
-        return false;
-      }
-    }
-
-    return false;
-  }
+class _Superseded implements Exception {
+  const _Superseded();
 }
