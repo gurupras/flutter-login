@@ -7,6 +7,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'package:liblogin/src/auth_bloc/auth_bloc.dart';
 import 'package:liblogin/src/auth_models.dart';
 import 'package:liblogin/src/auth_service.dart';
+import 'package:liblogin/src/login_page_exit.dart';
 
 /// Returned by a social-provider callback when the user cancelled.
 ///
@@ -63,9 +64,10 @@ class LoginPage extends StatelessWidget {
   /// account.
   final String savedEmail;
 
-  /// Placed over the page's top-left corner, for a way back out such as
-  /// "Not now". Null when the page is the only way forward.
-  final Widget? leading;
+  /// The way back out, when the page was opened over another page: one top
+  /// bar in the platform's own form ([LoginPageExitBar]). Null when the page
+  /// is the only way forward.
+  final LoginPageExit? exit;
 
   const LoginPage({
     super.key,
@@ -80,7 +82,7 @@ class LoginPage extends StatelessWidget {
     this.footer,
     this.hideProvidersTitle = false,
     this.savedEmail = '',
-    this.leading,
+    this.exit,
   }) : assert(
          // A null [socialProviders] means "use the built-in defaults", which
          // always include Google, so it can never strand the user on a login
@@ -151,9 +153,14 @@ class LoginPage extends StatelessWidget {
       ),
     ];
     if (authService.config.appleIdentityProviderID != null) {
+      // Apple's button is black with a white logo and label in every theme.
+      // On a dark card flutter_login keeps the row's outline, so its edge
+      // still shows.
       providers.add(
         LoginProvider(
           button: Buttons.apple,
+          backgroundColor: Colors.black,
+          foregroundColor: Colors.white,
           // The Apple glyph fills only about 13x16 of its 20px box, so at the
           // row's icon size it reads smaller than the full-box Google logo.
           // Scaling it up makes its height match.
@@ -175,7 +182,8 @@ class LoginPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final authService = context.read<AuthBloc>().authService;
-    final form = _RedirectFailureMessenger(
+    final way = exit;
+    return _RedirectFailureMessenger(
       authService: authService,
       child: FlutterLogin(
         title: title,
@@ -199,22 +207,16 @@ class LoginPage extends StatelessWidget {
           await authService.signUp(signupData.name!, signupData.password!),
         ),
         onRecoverPassword: authService.recoverPassword,
+        topBar: way == null
+            ? null
+            : LoginPageExitBar(exit: way, platform: Theme.of(context).platform),
       ),
-    );
-    final corner = leading;
-    if (corner == null) return form;
-    return Stack(
-      children: [
-        form,
-        SafeArea(
-          child: Align(alignment: Alignment.topLeft, child: corner),
-        ),
-      ],
     );
   }
 }
 
 /// The Apple glyph at a size that matches the Google logo's visual weight.
+/// It takes its colour from the row, which sets it against the row's fill.
 class _AppleLogo extends StatelessWidget {
   const _AppleLogo();
 
@@ -222,11 +224,7 @@ class _AppleLogo extends StatelessWidget {
   Widget build(BuildContext context) {
     return Transform.scale(
       scale: 1.25,
-      child: Icon(
-        Icons.apple,
-        size: 20,
-        color: Theme.of(context).colorScheme.onSurface,
-      ),
+      child: const Icon(Icons.apple, size: 20),
     );
   }
 }

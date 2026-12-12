@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_login/flutter_login.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:liblogin/liblogin.dart';
 import 'package:mockito/mockito.dart';
@@ -63,8 +64,9 @@ void main() {
     await signInResults.close();
   });
 
-  Widget wrap(Widget child) {
+  Widget wrap(Widget child, {Brightness brightness = Brightness.light}) {
     return MaterialApp(
+      theme: ThemeData(brightness: brightness),
       home: BlocProvider<AuthBloc>.value(value: authBloc, child: child),
     );
   }
@@ -111,6 +113,56 @@ void main() {
     },
   );
 
+  // Apple's button is black with a white logo and label in both themes
+  // (owner, 2026-12-12). On a dark card it keeps an outline so it shows.
+  for (final (brightness, background, foreground) in const [
+    (Brightness.light, Colors.black, Colors.white),
+    (Brightness.dark, Colors.black, Colors.white),
+  ]) {
+    testWidgets('the Apple row colours in the ${brightness.name} theme, and '
+        'the Google row keeps its own', (tester) async {
+      stubAuthService(appleIdentityProviderID: 'apple-idp');
+      await tester.pumpWidget(
+        wrap(const LoginPage(title: 'Test App'), brightness: brightness),
+      );
+      await tester.pump(const Duration(seconds: 5));
+
+      final providers = tester
+          .widget<FlutterLogin>(find.byType(FlutterLogin))
+          .loginProviders;
+      expect(providers.last.backgroundColor, background);
+      expect(providers.last.foregroundColor, foreground);
+      expect(providers.first.backgroundColor, isNull);
+      expect(providers.first.foregroundColor, isNull);
+
+      // As drawn: the row's fill, its logo and its label.
+      final row = tester.widget<Material>(
+        find
+            .ancestor(
+              of: find.text('Continue with Apple'),
+              matching: find.byType(Material),
+            )
+            .first,
+      );
+      expect(row.color, background);
+      final outline = (row.shape! as RoundedRectangleBorder).side;
+      if (brightness == Brightness.dark) {
+        final theme = Theme.of(tester.element(find.byType(FlutterLogin)));
+        expect(outline.style, BorderStyle.solid);
+        expect(outline.color, theme.colorScheme.outline);
+      } else {
+        expect(outline, BorderSide.none);
+      }
+      final logo = tester.element(find.byIcon(Icons.apple));
+      expect(IconTheme.of(logo).color, foreground);
+      final label = tester.widget<Text>(find.text('Continue with Apple'));
+      expect(label.style!.color, foreground);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
+    });
+  }
+
   testWidgets('the Google and Apple buttons are the same size', (tester) async {
     stubAuthService(appleIdentityProviderID: 'apple-idp');
     await tester.pumpWidget(wrap(const LoginPage(title: 'Test App')));
@@ -129,6 +181,46 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 30));
+  });
+
+  testWidgets('the Google and Apple icons share a column and so do the labels', (
+    tester,
+  ) async {
+    stubAuthService(appleIdentityProviderID: 'apple-idp');
+    for (final width in const [320.0, 420.0, 808.0]) {
+      tester.view.physicalSize = Size(width, 1127);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(wrap(const LoginPage(title: 'Test App')));
+      await tester.pump(const Duration(seconds: 5));
+
+      final googleIcon = tester.getRect(find.byType(SvgPicture));
+      final appleIcon = tester.getRect(find.byIcon(Icons.apple));
+      expect(
+        googleIcon.left,
+        moreOrLessEquals(appleIcon.left, epsilon: 0.01),
+        reason: 'icons share a left edge at $width wide',
+      );
+      expect(googleIcon.size, appleIcon.size);
+      expect(
+        tester.getTopLeft(find.text('Continue with Google')).dx,
+        moreOrLessEquals(
+          tester.getTopLeft(find.text('Continue with Apple')).dx,
+          epsilon: 0.01,
+        ),
+        reason: 'labels share a left edge at $width wide',
+      );
+      expect(
+        googleIcon.center.dy,
+        moreOrLessEquals(
+          tester.getCenter(find.text('Continue with Google')).dy,
+          epsilon: 1,
+        ),
+      );
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
+    }
   });
 
   testWidgets('omits the Apple provider when appleIdentityProviderID is null', (
@@ -530,4 +622,221 @@ void main() {
       ]);
     },
   );
+
+  group('the way back out', () {
+    const rose = Color(0xFF964655);
+
+    /// The page as an app with a rose (light) or near-black (dark) page
+    /// colour shows it, on [platform].
+    Future<void> pumpExit(
+      WidgetTester tester,
+      LoginPageExit? exit, {
+      required TargetPlatform platform,
+      Brightness brightness = Brightness.light,
+    }) async {
+      final dark = brightness == Brightness.dark;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(
+            platform: platform,
+            brightness: brightness,
+            colorScheme: dark
+                ? const ColorScheme.dark(
+                    primary: Color(0xFFD4899A),
+                    surface: Color(0xFF221518),
+                  )
+                : const ColorScheme.light(primary: rose),
+          ),
+          home: BlocProvider<AuthBloc>.value(
+            value: authBloc,
+            child: LoginPage(title: 'Test App', exit: exit),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(seconds: 2));
+    }
+
+    Future<void> drain(WidgetTester tester) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 30));
+    }
+
+    double luminanceContrast(Color a, Color b) {
+      final la = a.computeLuminance();
+      final lb = b.computeLuminance();
+      final hi = la > lb ? la : lb;
+      final lo = la > lb ? lb : la;
+      return (hi + 0.05) / (lo + 0.05);
+    }
+
+    testWidgets('no exit, no bar', (tester) async {
+      await pumpExit(tester, null, platform: TargetPlatform.android);
+      expect(find.byType(LoginPageExitBar), findsNothing);
+      await drain(tester);
+    });
+
+    for (final platform in [TargetPlatform.iOS, TargetPlatform.macOS]) {
+      testWidgets('back on $platform: a chevron and the previous page name '
+          'at the top left, the title centred', (tester) async {
+        var pressed = 0;
+        await pumpExit(
+          tester,
+          LoginPageExit.back(
+            onPressed: () => pressed++,
+            previousPageTitle: 'Accounts',
+            pageTitle: 'Sign in',
+          ),
+          platform: platform,
+        );
+        expect(find.byIcon(Icons.arrow_back_ios_new), findsOneWidget);
+        expect(find.byIcon(Icons.arrow_back), findsNothing);
+        expect(find.byIcon(Icons.close), findsNothing);
+        final word = tester.getRect(find.text('Accounts'));
+        expect(word.left, lessThan(60));
+        expect(word.top, lessThan(44));
+        final title = tester.getRect(find.text('Sign in'));
+        final width = tester.getSize(find.byType(LoginPage)).width;
+        expect(title.center.dx, moreOrLessEquals(width / 2, epsilon: 1));
+
+        await tester.tap(find.text('Accounts'));
+        expect(pressed, 1);
+        await drain(tester);
+      });
+
+      testWidgets('cancel on $platform: the word Cancel at the top left, '
+          'no chevron', (tester) async {
+        var pressed = 0;
+        await pumpExit(
+          tester,
+          LoginPageExit.cancel(onPressed: () => pressed++, pageTitle: 'Sign in'),
+          platform: platform,
+        );
+        expect(find.byIcon(Icons.arrow_back_ios_new), findsNothing);
+        expect(find.byIcon(Icons.close), findsNothing);
+        final word = tester.getRect(find.text('Cancel'));
+        expect(word.left, lessThan(40));
+        expect(word.top, lessThan(44));
+
+        await tester.tap(find.text('Cancel'));
+        expect(pressed, 1);
+        await drain(tester);
+      });
+    }
+
+    for (final platform in [
+      TargetPlatform.android,
+      TargetPlatform.linux,
+      TargetPlatform.windows,
+    ]) {
+      testWidgets('back on $platform: an arrow with the title beside it', (
+        tester,
+      ) async {
+        var pressed = 0;
+        await pumpExit(
+          tester,
+          LoginPageExit.back(
+            onPressed: () => pressed++,
+            previousPageTitle: 'Accounts',
+            pageTitle: 'Sign in',
+          ),
+          platform: platform,
+        );
+        expect(find.byIcon(Icons.arrow_back), findsOneWidget);
+        expect(find.byIcon(Icons.close), findsNothing);
+        expect(find.byIcon(Icons.arrow_back_ios_new), findsNothing);
+        // The previous page's name is an Apple convention only.
+        expect(find.text('Accounts'), findsNothing);
+        expect(find.byTooltip('Back'), findsOneWidget);
+        final arrow = tester.getRect(find.byIcon(Icons.arrow_back));
+        final title = tester.getRect(find.text('Sign in'));
+        expect(title.left, greaterThan(arrow.right));
+        expect(title.left, lessThan(100));
+
+        await tester.tap(find.byIcon(Icons.arrow_back));
+        expect(pressed, 1);
+        await drain(tester);
+      });
+
+      testWidgets('cancel on $platform: a close X, no word Cancel', (
+        tester,
+      ) async {
+        var pressed = 0;
+        await pumpExit(
+          tester,
+          LoginPageExit.cancel(onPressed: () => pressed++, pageTitle: 'Sign in'),
+          platform: platform,
+        );
+        expect(find.byIcon(Icons.close), findsOneWidget);
+        expect(find.byIcon(Icons.arrow_back), findsNothing);
+        expect(find.text('Cancel'), findsNothing);
+        expect(find.byTooltip('Close'), findsOneWidget);
+
+        await tester.tap(find.byIcon(Icons.close));
+        expect(pressed, 1);
+        await drain(tester);
+      });
+    }
+
+    for (final brightness in Brightness.values) {
+      testWidgets('the control reads on the page in the $brightness theme', (
+        tester,
+      ) async {
+        await pumpExit(
+          tester,
+          LoginPageExit.cancel(onPressed: () {}, pageTitle: 'Sign in'),
+          platform: TargetPlatform.android,
+          brightness: brightness,
+        );
+        final context = tester.element(find.byIcon(Icons.close));
+        final color = IconTheme.of(context).color!;
+        // What the page is painted with, top to bottom.
+        final merged = Theme.of(context);
+        for (final page in [merged.primaryColor, merged.primaryColorDark]) {
+          expect(
+            luminanceContrast(color, page),
+            greaterThanOrEqualTo(4.5),
+            reason: '$color on $page',
+          );
+        }
+        final title = tester.widget<Text>(find.text('Sign in'));
+        expect(title.style!.color, color);
+        await drain(tester);
+      });
+    }
+
+    testWidgets('the control is big enough to tap on every platform', (
+      tester,
+    ) async {
+      for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+        await pumpExit(
+          tester,
+          LoginPageExit.cancel(onPressed: () {}),
+          platform: platform,
+        );
+        final control = platform == TargetPlatform.iOS
+            ? find.byType(TextButton)
+            : find.byType(IconButton);
+        final size = tester.getSize(
+          find.descendant(
+            of: find.byType(LoginPageExitBar),
+            matching: control,
+          ),
+        );
+        expect(size.width, greaterThanOrEqualTo(44));
+        expect(size.height, greaterThanOrEqualTo(44));
+        await drain(tester);
+      }
+    });
+
+    testWidgets('the logo, title and card start below the bar', (tester) async {
+      await pumpExit(
+        tester,
+        LoginPageExit.cancel(onPressed: () {}, pageTitle: 'Sign in'),
+        platform: TargetPlatform.android,
+      );
+      final bar = tester.getRect(find.byType(LoginPageExitBar));
+      expect(tester.getRect(find.text('Test App')).top, greaterThan(bar.bottom));
+      await drain(tester);
+    });
+  });
 }
