@@ -1,3 +1,15 @@
+## 0.24.0 (2026-12-13)
+
+- New `LoginConfig.browserSession`, off by default: for a web app whose website
+  signs people in and whose server keeps the session in cookies the page cannot
+  read. When on, `AuthService` holds and stores no token, and erases tokens an
+  older version left in page storage. `restoreSession` renews once through
+  `signupOrigin/login/session/renew` and opens the account the server names,
+  or offline the account last renewed for. Renewal is scheduled from the
+  server's renewal time. `logout` and `signOut` call `/login/logout`. Every
+  sign-in method throws `UnsupportedError`. Needs @gurupras/login-backend 0.17.0
+  with `login.browserSession` configured. Apps that leave it off see no change.
+
 ## 0.23.0 (2026-12-12)
 
 - The default Apple button is black with a white logo and label, in light and
