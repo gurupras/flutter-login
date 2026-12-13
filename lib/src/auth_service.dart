@@ -14,6 +14,7 @@ import 'package:google_sign_in/google_sign_in.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 
 import 'package:liblogin/src/auth_models.dart';
+import 'package:liblogin/src/browser_session.dart';
 import 'package:liblogin/src/fusionauth_client.dart';
 import 'package:liblogin/src/login_config.dart';
 import 'package:liblogin/src/session_health.dart';
@@ -214,6 +215,14 @@ class AuthService {
 
   Timer? _refreshTokenTimer;
 
+  /// Set only in browser mode ([LoginConfig.browserSession]): the cookie
+  /// session's three calls. Null for every other app.
+  final BrowserSessionClient? _browser;
+
+  /// Browser mode: when the server said to renew next. Stands in for the
+  /// access token's expiry, which the page never sees.
+  DateTime? _browserRenewAt;
+
   /// One overall limit for a refresh, whichever routes it tries.
   static const Duration refreshBudget = Duration(seconds: 20);
 
@@ -388,7 +397,19 @@ class AuthService {
            GoogleSignInWrapper(
              serverClientId: config.googleServerClientId,
              clientId: config.googleIosClientId,
-           ) {
+           ),
+       _browser = config.browserSession
+           ? BrowserSessionClient(
+               origin: config.signupOrigin,
+               client: httpClient ?? http.Client(),
+             )
+           : null {
+    // The website signs people in, so a browser-mode page never receives a
+    // sign-in hand-back.
+    if (_browser != null) {
+      log.d('Browser mode: the session is held in cookies by the server');
+      return;
+    }
     // A desktop app gets the browser back on a listener on this machine,
     // opened on the port and path of the return address. An address it cannot
     // serve is refused here, not five minutes into a sign-in.
@@ -419,6 +440,10 @@ class AuthService {
   /// Reads what the device keeps between runs. Never throws: a store that
   /// cannot be read is reported on [lastFailure] (step start-up read).
   Future<void> init() async {
+    if (_browser != null) {
+      await _serialised(_eraseBrowserLeftovers);
+      return;
+    }
     try {
       _currentDeviceID = await _secureStorage.read(key: _deviceIDKey);
     } catch (e) {
@@ -620,7 +645,18 @@ class AuthService {
 
   /// Email and password sign-in. Never throws: a failure comes back as
   /// [SignInFailed] carrying a message safe to show.
+  /// Browser mode has no sign-in of its own: the website signs people in and
+  /// the server keeps the session. A call here is a wiring mistake in the app.
+  void _refuseInBrowserMode() {
+    if (_browser != null) {
+      throw UnsupportedError(
+        'Browser mode: the website signs people in, not the web app',
+      );
+    }
+  }
+
   Future<SignInResult> login(String username, String password) async {
+    _refuseInBrowserMode();
     final attempt = _signInAttempt;
     log.d('Password sign-in started for ${SignInLog.shortEmail(username)}');
     try {
@@ -651,6 +687,7 @@ class AuthService {
   /// verify their email, so the follow-up sign-in usually fails with the
   /// server's "Please verify your email" sentence, which is passed through.
   Future<SignInResult> signUp(String username, String password) async {
+    _refuseInBrowserMode();
     try {
       final response = await _httpClient.post(
         Uri.parse('${_config.signupOrigin}/login/register'),
@@ -676,6 +713,7 @@ class AuthService {
   /// Opens the browser sign-in page and returns whether it opened. The
   /// outcome of the sign-in itself arrives later on [signInResults].
   Future<bool> initiateGoogleLogin() {
+    _refuseInBrowserMode();
     return _initiateSocialLogin(
       idpHint: _config.googleIdentityProviderID,
       providerLabel: 'Google',
@@ -692,6 +730,7 @@ class AuthService {
   ///
   /// Throws a [StateError] if [LoginConfig.appleIdentityProviderID] is not set.
   Future<SignInResult> initiateAppleLogin() async {
+    _refuseInBrowserMode();
     final appleIdpID = _config.appleIdentityProviderID;
     if (appleIdpID == null) {
       throw StateError(
@@ -763,6 +802,7 @@ class AuthService {
   ///
   /// Throws a [StateError] if [LoginConfig.googleIdentityProviderID] is empty.
   Future<SignInResult> initiateGoogleNativeLogin() async {
+    _refuseInBrowserMode();
     final googleIdpID = _config.googleIdentityProviderID;
     if (googleIdpID.isEmpty) {
       throw StateError(
@@ -896,6 +936,7 @@ class AuthService {
   /// Asks the server to email a password reset link. Returns null on success,
   /// otherwise a message safe to show the user. Never throws.
   Future<String?> recoverPassword(String email) async {
+    _refuseInBrowserMode();
     try {
       final response = await _httpClient.post(
         Uri.parse('${_config.signupOrigin}/login/forgot-password'),
@@ -936,6 +977,9 @@ class AuthService {
   /// shows the account chooser instead of reusing this account.
   Future<void> signOut() async {
     log.d('Signing out');
+    // Browser mode: the server's log-out ends the session and its cookies, and
+    // the website's own sign-in pages hold no separate session to end.
+    if (_browser != null) return logout();
     final refreshToken = _currentRefreshToken;
     if (refreshToken != null) {
       try {
@@ -966,7 +1010,22 @@ class AuthService {
   /// signed out and deletes the stored session as well as it can. Never
   /// throws: a failed delete is reported on [lastFailure], and the marker keeps
   /// the left-over tokens from being restored.
+  ///
+  /// Browser mode: asks the server first to end the session, which is the only
+  /// way to clear cookies the page cannot read. That call is best effort and
+  /// limited to 10 seconds, so being offline never blocks signing out.
   Future<void> logout() async {
+    final browser = _browser;
+    if (browser != null) {
+      _refreshTokenTimer?.cancel();
+      _refreshRetryTimer?.cancel();
+      final ended = await browser.logout().timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => false,
+      );
+      if (!ended) log.w('The server did not confirm the log out');
+      _browserRenewAt = null;
+    }
     _bumpAuthGeneration();
     _refreshTokenTimer?.cancel();
     _refreshRetryTimer?.cancel();
@@ -1028,6 +1087,27 @@ class AuthService {
     _clearFailure(SessionStep.delete);
     _record(SessionStep.delete, 'ok');
     return true;
+  }
+
+  /// Keys that hold a token or a sign-in blob. A web page's storage is open to
+  /// every script on it, so browser mode keeps none of these.
+  static const List<String> _secretKeys = [
+    _accessTokenKey,
+    _idTokenKey,
+    _refreshTokenKey,
+    _lastLoginCredentialsKey,
+  ];
+
+  /// Browser mode: deletes tokens an older version of the web app stored. The
+  /// account id and email are not secret and stay.
+  Future<void> _eraseBrowserLeftovers() async {
+    for (final key in _secretKeys) {
+      try {
+        await _secureStorage.delete(key: key);
+      } catch (e) {
+        log.w('Could not erase a stored token: ${e.runtimeType}');
+      }
+    }
   }
 
   Future<void> _storeLoginResponse(LoginResponse response) async {
@@ -1323,6 +1403,11 @@ class AuthService {
     _refreshTokenTimer?.cancel();
     _refreshRetryTimer?.cancel();
 
+    if (_browser != null) {
+      _scheduleBrowserRenewal();
+      return;
+    }
+
     if (_currentAccessToken == null) {
       return;
     }
@@ -1367,6 +1452,30 @@ class AuthService {
     } catch (e) {
       log.e('Error scheduling token refresh: ${e.runtimeType}');
     }
+  }
+
+  /// Browser mode: renews 15 minutes before the time the server named, or
+  /// halfway there for a shorter session, so a short-lived session cannot
+  /// renew in a tight loop.
+  void _scheduleBrowserRenewal() {
+    final renewAt = _browserRenewAt;
+    if (renewAt == null) return;
+    final left = renewAt.difference(DateTime.now());
+    if (left <= Duration.zero) {
+      // The server just named a time already past: a clock far ahead. Retry
+      // on the usual backoff instead of at once.
+      log.w('The renewal time is already past; retrying later.');
+      _scheduleRefreshRetry();
+      return;
+    }
+    const early = Duration(minutes: 15);
+    final wait = left > early * 2 ? left - early : left ~/ 2;
+    _nextRefreshRetryDelay = _initialRefreshRetryDelay;
+    log.i('Scheduling session renewal in ${wait.inMinutes} minutes.');
+    _refreshTokenTimer = Timer(wait, () {
+      log.i('Scheduled session renewal triggered.');
+      _attemptTokenRefresh();
+    });
   }
 
   /// Refreshes now, whatever the token's age, sharing one run with every other
@@ -1426,6 +1535,7 @@ class AuthService {
   }
 
   Future<RefreshOutcome> _refreshOnce(int generation) async {
+    if (_browser != null) return _renewBrowserSession(generation);
     bool stale() => generation != _authGeneration;
     final refreshToken = _currentRefreshToken;
     final credentials = _currentLastLoginCredentials;
@@ -1521,6 +1631,57 @@ class AuthService {
     return RefreshOutcome.renewed;
   }
 
+  /// Browser mode's renewal: the server renews the cookies and names the
+  /// account. Nothing here holds a token.
+  Future<RefreshOutcome> _renewBrowserSession(int generation) async {
+    final answer = await _browser!.renew();
+    if (generation != _authGeneration) return RefreshOutcome.superseded;
+    switch (answer) {
+      case BrowserRenewed(:final userID, :final email, :final renewAt):
+        final expected = _currentUserID;
+        if (expected != null && expected != userID) {
+          // The cookies are shared by every tab of the site: another tab
+          // signed in to a different account. This tab's session is over.
+          log.w('The browser session now belongs to another account');
+          _lastFailure = SessionFailure(
+            kind: FailureKind.server,
+            step: SessionStep.renew,
+            errorType: 'another account',
+            message: 'this browser is now signed in to another account',
+            time: DateTime.now(),
+          );
+          return RefreshOutcome.refused;
+        }
+        _clearFailure(SessionStep.renew);
+        _currentUserID = userID;
+        if (email != null) _currentEmail = email;
+        _browserRenewAt = renewAt;
+        _scheduleTokenRefresh();
+        // Stores the account id and email only: browser mode holds no token.
+        unawaited(_queueSave(generation));
+        return RefreshOutcome.renewed;
+      case BrowserSignedOut():
+        _lastFailure = SessionFailure(
+          kind: FailureKind.server,
+          step: SessionStep.renew,
+          errorType: '401',
+          message: 'the server ended this sign-in',
+          time: DateTime.now(),
+        );
+        return RefreshOutcome.refused;
+      case BrowserUnreachable(:final reason):
+        log.w('Session renewal got no usable answer: $reason');
+        _lastFailure = SessionFailure(
+          kind: FailureKind.server,
+          step: SessionStep.renew,
+          errorType: reason,
+          message: 'the server could not renew the sign-in',
+          time: DateTime.now(),
+        );
+        return RefreshOutcome.unreachable;
+    }
+  }
+
   Future<void> _attemptTokenRefresh() async {
     if (_refreshInFlight != null) {
       log.d('Refresh already in progress. Skipping.');
@@ -1583,6 +1744,7 @@ class AuthService {
   /// A session in use but not yet saved is kept, not swapped for the older
   /// stored one: saving it is retried instead.
   Future<bool> restoreSession() async {
+    if (_browser != null) return _restoreBrowserSession();
     if (!_saveState.value.saved && _hasSession) {
       unawaited(retrySave());
       return true;
@@ -1626,9 +1788,54 @@ class AuthService {
     return true;
   }
 
+  /// Browser mode's start check. Unlike the app's, it asks the server, within
+  /// [refreshBudget]: only the server knows whose session the cookies hold.
+  ///
+  /// - Renewed: that account is signed in. True.
+  /// - Refused (401, or another account's session): false. The server has
+  ///   cleared its session cookies; the website signs the person in again.
+  /// - No answer (offline): the account this browser last renewed for, if
+  ///   any, so the planner still opens offline. Renewal keeps retrying, and a
+  ///   later refusal arrives on [refreshOutcomes].
+  ///
+  /// A sign-out marker is not consulted: the server's cookie is the truth
+  /// here, and the website may have signed the person in since.
+  Future<bool> _restoreBrowserSession() async {
+    await beginSessionChange();
+    _forgetInMemory();
+    _browserRenewAt = null;
+    _lastFailure = null;
+    String? lastUserID;
+    String? lastEmail;
+    try {
+      lastUserID = await _secureStorage.read(key: _userIDKey);
+      lastEmail = await _secureStorage.read(key: _emailKey);
+    } catch (e) {
+      log.w('Could not read the last account: ${e.runtimeType}');
+    }
+    // Compared against nothing: the account this browser last saw may since
+    // have signed out on the website and another signed in.
+    final outcome = await refreshNow();
+    switch (outcome) {
+      case RefreshOutcome.renewed:
+        return true;
+      case RefreshOutcome.unreachable || RefreshOutcome.noPath:
+        if (lastUserID == null) return false;
+        _currentUserID = lastUserID;
+        _currentEmail = lastEmail;
+        _scheduleRefreshRetry();
+        return true;
+      case RefreshOutcome.refused || RefreshOutcome.superseded:
+        return false;
+    }
+  }
+
   /// Picks up tokens another tab or process stored, with no network. Answers
   /// whether the stored session differed from the one held here.
+  ///
+  /// Browser mode stores no tokens, so there is nothing to pick up: false.
   Future<bool> adoptStoredSessionIfChanged() async {
+    if (_browser != null) return false;
     final String? access;
     final String? refresh;
     try {

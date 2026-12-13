@@ -85,6 +85,19 @@ class LoginConfig {
   /// not a sign-in and creates no session.
   final Future<LoginDevice?> Function()? describeDevice;
 
+  /// A web app whose website signs people in, with the session held by the
+  /// server in cookies the page cannot read. Off by default; every other app
+  /// leaves it off and nothing below changes for it.
+  ///
+  /// When on, [AuthService] never holds or stores a token and offers no
+  /// sign-in of its own: [AuthService.restoreSession] asks
+  /// `[signupOrigin]/login/session/renew` whose session this is, renewal calls
+  /// the same address, and [AuthService.logout] calls `/login/logout`. Each
+  /// request carries `X-Session-Kind: browser`, so the server answers with
+  /// cookies, not tokens. [signupOrigin] must be the page's own address: the
+  /// cookies are sent only to it.
+  final bool browserSession;
+
   LoginConfig({
     required this.loginDomain,
     required this.signupOrigin,
@@ -99,6 +112,7 @@ class LoginConfig {
     this.useNativeGoogle = true,
     this.appID,
     this.describeDevice,
+    this.browserSession = false,
   });
 
   /// What is wrong with [address] as the return address of a Linux or Windows
