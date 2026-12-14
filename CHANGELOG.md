@@ -1,3 +1,9 @@
+## 0.24.1 (2026-12-13)
+
+- Dropped the `flutter_vector_icons` dependency. Nothing in the library used
+  it, and it made every app ship its 19 icon font files (about 5 MB on the
+  web). The widgetbook keeps its own dependency.
+
 ## 0.24.0 (2026-12-13)
 
 - New `LoginConfig.browserSession`, off by default: for a web app whose website
